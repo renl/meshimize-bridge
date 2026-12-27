@@ -182,6 +182,7 @@ func connect(ctx context.Context, dir string, config *Config, moved bool, c *con
 	}
 	c.say("Open this page, check that it shows the code %s, and choose your agents:", printable(request.Code, 20))
 	c.say("  %s", printable(request.ApprovalURL, 500))
+	c.say("If this page doesn't come back after you sign in, open the link again.")
 	c.say("")
 	c.say("Waiting for your approval. The code works for %d minutes.", max(request.ExpiresIn/60, 1))
 	c.open(request.ApprovalURL) // The link is on screen if this fails.
