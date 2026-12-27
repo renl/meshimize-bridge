@@ -78,14 +78,17 @@ func newBridge(dir string, config *Config, state *State, secret string) *Bridge 
 	}
 }
 
-var errSettingsGone = errors.New("Bridge's settings were removed or replaced")
+var (
+	errSettingsGone = errors.New("Bridge's settings were removed or replaced")
+	errRestart      = errors.New("Bridge is restarting")
+)
 
 // Run listens until the context ends or the owner removes this Bridge.
 func (b *Bridge) Run(ctx context.Context) error {
 	ctx, b.quit = context.WithCancelCause(ctx)
 	defer b.quit(nil)
-	b.update(func() { b.state.Listening, b.state.Problem = time.Time{}, "" })
-	go b.watchSettings(ctx)
+	b.update(func() { b.state.Listening, b.state.Problem, b.state.Version = time.Time{}, "", version })
+	go b.watchSettings(ctx, b.config.Restarted)
 
 	retry := b.timing.retryMin
 	for {
@@ -258,7 +261,7 @@ func (b *Bridge) updateAgent(id string, w *worker, change func(*AgentState)) {
 	})
 }
 
-func (b *Bridge) watchSettings(ctx context.Context) {
+func (b *Bridge) watchSettings(ctx context.Context, restarted time.Time) {
 	var last time.Time
 	if info, err := os.Stat(configPath(b.dir)); err == nil {
 		last = info.ModTime()
@@ -285,6 +288,10 @@ func (b *Bridge) watchSettings(ctx context.Context) {
 		last = info.ModTime()
 		if config.Login != b.login {
 			b.quit(errSettingsGone)
+			return
+		}
+		if !config.Restarted.Equal(restarted) {
+			b.quit(errRestart)
 			return
 		}
 		b.mu.Lock()

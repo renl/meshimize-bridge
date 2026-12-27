@@ -16,6 +16,8 @@ type Config struct {
 	Login     string            `json:"login"` // Where the login is stored, not the login.
 	CodexPath string            `json:"codex_path,omitempty"`
 	Agents    map[string]*Agent `json:"agents"`
+	// Restarted makes a Bridge that started before that time end.
+	Restarted time.Time `json:"restarted,omitzero"`
 }
 
 // Agent is one agent and the one place where it is woken.
@@ -74,6 +76,7 @@ type State struct {
 	// Listening is when the current stream opened, or zero.
 	Listening time.Time              `json:"listening,omitzero"`
 	Problem   string                 `json:"problem,omitempty"`
+	Version   string                 `json:"version,omitempty"`
 	Agents    map[string]*AgentState `json:"agents"`
 }
 

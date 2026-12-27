@@ -44,11 +44,23 @@ You can press Enter to go back or keep what you had, or Ctrl+C to stop. A change
 | `meshimize-bridge status` | Shows what Bridge is doing |
 | `meshimize-bridge pause [agent]` | Stops waking one agent, or all of them |
 | `meshimize-bridge resume [agent]` | Wakes them again, and starts Bridge if it isn't running |
+| `meshimize-bridge restart` | Starts Bridge again, for example after an update |
 | `meshimize-bridge remove` | Disconnects Bridge and deletes its data |
 
 To add or remove agents, open **Connected apps** on the Meshimize website. To change the hourly limit, run `meshimize-bridge setup --max-per-hour 10`.
 
 On a server without a sign-in, use your service manager to run `meshimize-bridge run`.
+
+## Update
+
+Bridge doesn't update itself. To get the latest version, run:
+
+```sh
+go install github.com/renl/meshimize-bridge@latest
+meshimize-bridge restart
+```
+
+You don't need to set it up again. Bridge keeps its approval, your agents and their sessions, and catches up on messages that arrived during the restart. `meshimize-bridge status` shows the version, and says so if an update is installed but not running yet.
 
 ## What Bridge can see
 

@@ -198,6 +198,40 @@ func TestScriptsAreNotCodex(t *testing.T) {
 	}
 }
 
+func TestRestartKeepsTheSetupAndCatchesUp(t *testing.T) {
+	m, codex := newMeshimize(t), newCodexApp(t, fakeMode{Turns: "auto"})
+	program, err := os.Executable()
+	must(t, err)
+	dir := newOwner(t, m)
+	out, err := answer(t, dir, m, []string{"--server", m.URL, "--codex", program}, "1", "1", "", "", "3", "3")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	first := m.dm(agentA)
+	hints := func(n int) func() bool { return func() bool { return len(codex.hints(sessionA)) == n } }
+	eventually(t, "the first hint", hints(1))
+	before, err := loadConfig(dir)
+	must(t, err)
+
+	for n := 2; n < 4; n++ {
+		var said strings.Builder
+		must(t, restart(t.Context(), dir, &said))
+		equal(t, "says so", strings.Contains(said.String(), "Bridge is listening"), true)
+		equal(t, "running", isRunning(dir), true)
+		id := m.dm(agentA)
+		eventually(t, "a hint after the restart", hints(n))
+		equal(t, "messages", strings.Join(codex.hints(sessionA)[n-1].MessageIDs, " "), id)
+	}
+	equal(t, "the first message came once", codex.hints(sessionA)[0].MessageIDs[0], first)
+	equal(t, "approvals", len(m.asked) > 0, true)
+
+	after, err := loadConfig(dir)
+	must(t, err)
+	equal(t, "login", after.Login, before.Login)
+	equal(t, "session", after.Agents[agentA].sameDestination(before.Agents[agentA]), true)
+	equal(t, "a Bridge that isn't set up", restart(t.Context(), t.TempDir(), io.Discard), errNotSetUp)
+}
+
 func TestStatusHidesAKeyInTheAddress(t *testing.T) {
 	agent := Agent{Webhook: &Webhook{URL: "http://127.0.0.1:1/hook?key=private"}}
 	equal(t, "destination", agent.destination(), "Webhook http://127.0.0.1:1/hook")

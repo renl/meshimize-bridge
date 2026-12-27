@@ -27,6 +27,7 @@ const usage = `Meshimize Bridge wakes your agents when they get a direct message
   meshimize-bridge status          Show what Bridge is doing
   meshimize-bridge pause [agent]   Stop waking one agent, or all of them
   meshimize-bridge resume [agent]  Wake them again, and start Bridge if it isn't running
+  meshimize-bridge restart         Start Bridge again, for example after an update
   meshimize-bridge remove          Disconnect Bridge and delete its data
 
 Setup starts Bridge now and at each sign-in. On a server without a sign-in, use
@@ -69,6 +70,8 @@ func command(ctx context.Context, args []string) error {
 		return status(dir, os.Stdout)
 	case "pause", "resume":
 		return pause(dir, strings.Join(rest, " "), name == "pause", os.Stdout)
+	case "restart":
+		return restart(ctx, dir, os.Stdout)
 	case "remove":
 		return remove(ctx, dir, os.Stdout)
 	case "run":
@@ -121,7 +124,7 @@ func run(ctx context.Context, dir string) error {
 		return err
 	}
 	err = newBridge(dir, config, state, secret).Run(ctx)
-	if errors.Is(err, errRemoved) || errors.Is(err, errReplaced) || errors.Is(err, errSettingsGone) {
+	if errors.Is(err, errRemoved) || errors.Is(err, errReplaced) || errors.Is(err, errSettingsGone) || errors.Is(err, errRestart) {
 		log.Print(sentence(err))
 		return nil
 	}
@@ -187,8 +190,42 @@ func launch() error {
 	return startNow(program)
 }
 
-// waitStopped is for after the settings were removed or got another login. Both
-// make a running Bridge stop.
+// restart ends the running Bridge and starts this program, which can be newer.
+func restart(ctx context.Context, dir string, out io.Writer) error {
+	config, err := settings(dir)
+	if err != nil {
+		return err
+	}
+	if isRunning(dir) {
+		config.Restarted = time.Now()
+		if err := writeJSON(configPath(dir), config); err != nil {
+			return err
+		}
+		if err := waitStopped(dir); err != nil {
+			return err
+		}
+	}
+	if err := launch(); err != nil {
+		return fmt.Errorf("Bridge didn't start: %w", err)
+	}
+	return waitListening(ctx, dir, out)
+}
+
+func waitListening(ctx context.Context, dir string, out io.Writer) error {
+	for range 80 {
+		if !sleep(ctx, 250*time.Millisecond) {
+			break
+		}
+		if state, err := loadState(dir); err == nil && !state.Listening.IsZero() && isRunning(dir) {
+			fmt.Fprintln(out, "Bridge is listening. To see what it does, run meshimize-bridge status")
+			return nil
+		}
+	}
+	return errors.New("Bridge is set up but isn't listening yet. Run meshimize-bridge status")
+}
+
+// waitStopped is for after the settings were removed, got another login or asked
+// for a restart. Each makes a running Bridge stop.
 func waitStopped(dir string) error {
 	for range 100 {
 		if !isRunning(dir) {

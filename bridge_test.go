@@ -825,6 +825,25 @@ func TestANewLoginStopsTheRunningBridge(t *testing.T) {
 	}
 }
 
+func TestStatusShowsAnUpdateThatIsNotRunningYet(t *testing.T) {
+	m := newMeshimize(t)
+	newCodexApp(t, fakeMode{})
+	dir := newHome(t, m, map[string]*Agent{agentA: codexAt(sessionA)})
+	const hint = "still runs another version"
+	b := startBridge(t, dir, nil)
+	b.listen()
+	release, err := lock(lockPath(dir))
+	must(t, err)
+	defer release()
+	if out := statusText(t, dir); strings.Contains(out, hint) {
+		t.Fatal(out)
+	}
+	b.update(func() { b.state.Version = "0.0.1" })
+	if out := statusText(t, dir); !strings.Contains(out, hint) {
+		t.Fatal(out)
+	}
+}
+
 func TestOwnerRemovesAnAgentThenTheBridge(t *testing.T) {
 	m, codex := newMeshimize(t), newCodexApp(t, fakeMode{Turns: "auto"})
 	dir := newHome(t, m, map[string]*Agent{agentA: codexAt(sessionA), agentB: codexAt(sessionB)})

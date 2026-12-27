@@ -374,14 +374,5 @@ func finishSetup(ctx context.Context, dir string, config *Config, c *console) er
 			return fmt.Errorf("Bridge didn't start: %w", err)
 		}
 	}
-	for range 80 {
-		if !sleep(ctx, 250*time.Millisecond) {
-			break
-		}
-		if state, err := loadState(dir); err == nil && !state.Listening.IsZero() && isRunning(dir) {
-			c.say("Bridge is listening. To see what it does, run meshimize-bridge status")
-			return nil
-		}
-	}
-	return errors.New("Bridge is set up but isn't listening yet. Run meshimize-bridge status")
+	return waitListening(ctx, dir, c.out)
 }

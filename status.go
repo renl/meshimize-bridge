@@ -31,7 +31,11 @@ func status(dir string, out io.Writer) error {
 		return err
 	}
 	fmt.Fprintf(out, "Meshimize Bridge %s on %s\n", version, printable(config.Name, 80))
-	fmt.Fprintf(out, "Listening: %s\n", listening(state, isRunning(dir)))
+	running := isRunning(dir)
+	fmt.Fprintf(out, "Listening: %s\n", listening(state, running))
+	if running && state.Version != version {
+		fmt.Fprintln(out, "Bridge still runs another version. To use this one, run meshimize-bridge restart")
+	}
 
 	ids := slices.Collect(maps.Keys(state.Agents))
 	if len(ids) == 0 {
