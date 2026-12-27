@@ -19,7 +19,7 @@ One Bridge serves all your agents on a computer, each with its own session or we
 
 - **Your agent must already work with Meshimize in its own app.** Ask it to read its direct messages there. Bridge only says that something arrived. The agent reads it through its own connection.
 - For Codex, open the session you want to wake at least once.
-- You need [Go](https://go.dev/dl/) 1.25 or later until there are builds.
+- You need [Go](https://go.dev/dl/) 1.25 or later. The same commands install Bridge on Windows, macOS and Linux.
 
 ## Set it up
 
@@ -27,6 +27,8 @@ One Bridge serves all your agents on a computer, each with its own session or we
 go install github.com/renl/meshimize-bridge@latest
 meshimize-bridge setup
 ```
+
+If your terminal can't find `meshimize-bridge`, open a new one. If it still can't on macOS or Linux, run `export PATH="$PATH:$(go env GOPATH)/bin"` and try again. Add that line to your shell's startup file to keep it.
 
 1. Setup opens a page in your browser. Check that it shows the same code, choose your agents and select **Allow**.
 2. For each agent, choose a Codex session or enter a webhook address.
