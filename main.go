@@ -196,6 +196,16 @@ func restart(ctx context.Context, dir string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	program, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	// The startup entry can still name an older copy in another folder.
+	if !ownFolder() && hasStartup() {
+		if err := addStartup(program); err != nil {
+			fmt.Fprintf(out, "Bridge may not start by itself when you sign in: %v\n", err)
+		}
+	}
 	if isRunning(dir) {
 		config.Restarted = time.Now()
 		if err := writeJSON(configPath(dir), config); err != nil {
@@ -205,18 +215,25 @@ func restart(ctx context.Context, dir string, out io.Writer) error {
 			return err
 		}
 	}
+	launched := time.Now()
 	if err := launch(); err != nil {
 		return fmt.Errorf("Bridge didn't start: %w", err)
 	}
-	return waitListening(ctx, dir, out)
+	return waitListening(ctx, dir, launched, out)
 }
 
-func waitListening(ctx context.Context, dir string, out io.Writer) error {
+// waitListening waits for the Bridge that was launched at that time, which must be
+// this version. Without a time, any running Bridge will do.
+func waitListening(ctx context.Context, dir string, launched time.Time, out io.Writer) error {
 	for range 80 {
 		if !sleep(ctx, 250*time.Millisecond) {
 			break
 		}
-		if state, err := loadState(dir); err == nil && !state.Listening.IsZero() && isRunning(dir) {
+		if state, err := loadState(dir); err == nil && state.Listening.After(launched) && isRunning(dir) {
+			if !launched.IsZero() && state.Version != version {
+				program, _ := os.Executable()
+				return fmt.Errorf("another copy of Bridge started, not this one (version %s). If a service starts Bridge, let it use %s", version, program)
+			}
 			fmt.Fprintln(out, "Bridge is listening. To see what it does, run meshimize-bridge status")
 			return nil
 		}

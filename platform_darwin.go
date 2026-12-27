@@ -67,6 +67,15 @@ func launchAgent(program, path string) string {
 `
 }
 
+func hasStartup() bool {
+	path, err := startupFile()
+	if err != nil {
+		return false
+	}
+	_, err = os.Stat(path)
+	return err == nil
+}
+
 func removeStartup() error {
 	path, err := startupFile()
 	if err != nil {

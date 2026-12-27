@@ -369,10 +369,12 @@ func finishSetup(ctx context.Context, dir string, config *Config, c *console) er
 			c.say("Bridge won't start by itself when you sign in: %v", err)
 		}
 	}
+	var launched time.Time
 	if !isRunning(dir) {
+		launched = time.Now()
 		if err := launch(); err != nil {
 			return fmt.Errorf("Bridge didn't start: %w", err)
 		}
 	}
-	return waitListening(ctx, dir, c.out)
+	return waitListening(ctx, dir, launched, c.out)
 }

@@ -72,6 +72,18 @@ func addRunValue(path, program string) error {
 	return key.SetStringValue(runValue, `"`+program+`" start`)
 }
 
+func hasStartup() bool { return hasRunValue(runKey) }
+
+func hasRunValue(path string) bool {
+	key, err := registry.OpenKey(registry.CURRENT_USER, path, registry.QUERY_VALUE)
+	if err != nil {
+		return false
+	}
+	defer key.Close()
+	_, _, err = key.GetStringValue(runValue)
+	return err == nil
+}
+
 func removeStartup() error { return removeRunValue(runKey) }
 
 func removeRunValue(path string) error {

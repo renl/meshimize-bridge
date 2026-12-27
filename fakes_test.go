@@ -212,6 +212,7 @@ type meshimize struct {
 	messages map[string][]Position
 	streams  map[chan string]bool
 	opened   int
+	gone     func() // Runs once, right after a stream ended.
 	checks   int
 	mute     bool                     // Accept messages without a notice.
 	hold     map[string]chan struct{} // Answer this agent's checks only once it closes.
@@ -340,7 +341,12 @@ func (m *meshimize) stream(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		m.mu.Lock()
 		delete(m.streams, events)
+		gone := m.gone
+		m.gone = nil
 		m.mu.Unlock()
+		if gone != nil {
+			gone()
+		}
 	}()
 	w.WriteHeader(200)
 	for {

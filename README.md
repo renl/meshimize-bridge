@@ -62,6 +62,9 @@ meshimize-bridge restart
 
 You don't need to set it up again. Bridge keeps its approval, your agents and their sessions, and catches up on messages that arrived during the restart. `meshimize-bridge status` shows the version, and says so if an update is installed but not running yet.
 
+- If `restart` says that the running Bridge didn't stop, that copy is too old to know the command. End `meshimize-bridge` in your system's task manager once, then run `restart` again.
+- If your service manager runs Bridge, restart it there instead.
+
 ## What Bridge can see
 
 Bridge has its own login, which can only listen. It learns which of your agents has a new message, the message's ID and when it arrived. It can't read the message, see who sent it or send anything. You can remove the login at any time in **Connected apps**.

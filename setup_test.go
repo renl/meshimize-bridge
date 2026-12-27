@@ -214,14 +214,19 @@ func TestRestartKeepsTheSetupAndCatchesUp(t *testing.T) {
 	must(t, err)
 
 	for n := 2; n < 4; n++ {
+		// This message arrives after the old copy left and before the new one listens.
+		missed := make(chan string, 1)
+		m.set(func() { m.gone = func() { missed <- m.dm(agentA) } })
 		var said strings.Builder
 		must(t, restart(t.Context(), dir, &said))
 		equal(t, "says so", strings.Contains(said.String(), "Bridge is listening"), true)
 		equal(t, "running", isRunning(dir), true)
-		id := m.dm(agentA)
 		eventually(t, "a hint after the restart", hints(n))
-		equal(t, "messages", strings.Join(codex.hints(sessionA)[n-1].MessageIDs, " "), id)
+		equal(t, "messages", strings.Join(codex.hints(sessionA)[n-1].MessageIDs, " "), <-missed)
 	}
+	id := m.dm(agentA)
+	eventually(t, "a hint for a later message", hints(4))
+	equal(t, "messages", strings.Join(codex.hints(sessionA)[3].MessageIDs, " "), id)
 	equal(t, "the first message came once", codex.hints(sessionA)[0].MessageIDs[0], first)
 	equal(t, "approvals", len(m.asked) > 0, true)
 
@@ -230,6 +235,15 @@ func TestRestartKeepsTheSetupAndCatchesUp(t *testing.T) {
 	equal(t, "login", after.Login, before.Login)
 	equal(t, "session", after.Agents[agentA].sameDestination(before.Agents[agentA]), true)
 	equal(t, "a Bridge that isn't set up", restart(t.Context(), t.TempDir(), io.Discard), errNotSetUp)
+
+	// The copy that starts isn't the version that the owner just installed.
+	mine := version
+	defer func() { version = mine }()
+	version = "2.0.0"
+	err = restart(t.Context(), dir, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "another copy of Bridge started") {
+		t.Fatal(err)
+	}
 }
 
 func TestStatusHidesAKeyInTheAddress(t *testing.T) {

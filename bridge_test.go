@@ -214,6 +214,7 @@ func TestOpensClosedSessionsOneAtATime(t *testing.T) {
 				}
 			}
 			first := next()
+			opened := time.Now()
 			time.Sleep(2 * fast.openAfter)
 			equal(t, "opened together", len(b.links), 0)
 			if starts {
@@ -222,6 +223,9 @@ func TestOpensClosedSessionsOneAtATime(t *testing.T) {
 				codex.turns(first, fakeTurn(mine, "interrupted", false))
 			}
 			second := next()
+			if waited := time.Since(opened); !starts && waited < 3*fast.openAfter {
+				t.Fatalf("opened after %v", waited)
+			}
 			equal(t, "both opened", first != second && (second == sessionA || second == sessionB), true)
 			time.Sleep(2 * fast.openAfter)
 			equal(t, "opened again", len(b.links), 0)
