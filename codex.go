@@ -42,7 +42,11 @@ var errUnclear = errors.New("Codex stopped without a clear result")
 
 // queueCodex adds text to a session. Codex runs it after any work in progress.
 func queueCodex(ctx context.Context, codex, session, text string) error {
-	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Once Codex starts, let it finish, so that the result is known.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, codex, "queue", "--thread", session, "--message", text)
 	hideWindow(cmd)
@@ -173,18 +177,17 @@ func (s *appServer) call(method string, params, out any) error {
 type codexSession struct {
 	ID        string `json:"id"`
 	Name      string `json:"name"`
-	Preview   string `json:"preview"`
 	Folder    string `json:"cwd"`
 	UpdatedAt int64  `json:"updatedAt"`
 }
 
-// Title is the session's name, or the start of its first message.
+// Title is the session's name, or the end of its ID. Codex also gives the first
+// message, but that is private.
 func (s codexSession) Title() string {
-	title := s.Name
-	if title == "" {
-		title = s.Preview
+	if name := printable(s.Name, 60); name != "" {
+		return name
 	}
-	return printable(title, 60)
+	return "Unnamed, ID ends in " + printable(s.ID[max(0, len(s.ID)-8):], 8)
 }
 
 func listSessions(ctx context.Context, codex string) ([]codexSession, error) {

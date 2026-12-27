@@ -64,7 +64,7 @@ func command(ctx context.Context, args []string) error {
 	}
 	switch name {
 	case "setup":
-		return setup(ctx, dir, rest, newConsole(os.Stdin, os.Stdout))
+		return setup(ctx, dir, rest, newConsole(ctx, os.Stdin, os.Stdout))
 	case "status":
 		return status(dir, os.Stdout)
 	case "pause", "resume":
@@ -113,7 +113,7 @@ func run(ctx context.Context, dir string) error {
 	if err != nil {
 		return err
 	}
-	secret, err := loadLogin(ctx, dir)
+	secret, err := loadLogin(ctx, dir, config.Login)
 	if errors.Is(err, errNoSecret) {
 		return errors.New("the login is missing. Run meshimize-bridge setup")
 	}
@@ -129,9 +129,9 @@ func run(ctx context.Context, dir string) error {
 }
 
 // loadLogin waits for the credential store, which can still be locked right after sign-in.
-func loadLogin(ctx context.Context, dir string) (string, error) {
+func loadLogin(ctx context.Context, dir, key string) (string, error) {
 	for {
-		secret, err := loadSecret(dir, loginKey())
+		secret, err := loadSecret(dir, key)
 		if err == nil || errors.Is(err, errNoSecret) {
 			return secret, err
 		}
@@ -187,11 +187,9 @@ func launch() error {
 	return startNow(program)
 }
 
-// stopRunning deletes the settings, which makes a running Bridge stop.
-func stopRunning(dir string) error {
-	if err := os.Remove(configPath(dir)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
+// waitStopped is for after the settings were removed or got another login. Both
+// make a running Bridge stop.
+func waitStopped(dir string) error {
 	for range 100 {
 		if !isRunning(dir) {
 			return nil
@@ -249,20 +247,23 @@ func remove(ctx context.Context, dir string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	secret, err := loadSecret(dir, loginKey())
+	secret, err := loadSecret(dir, config.Login)
 	if err == nil {
 		err = newAPI(config.Server, secret).Remove(ctx)
 	}
 	approvalLeft := err != nil && !errors.Is(err, errRemoved)
 
-	stopErr := stopRunning(dir)
+	if err := os.Remove(configPath(dir)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	stopErr := waitStopped(dir)
 	var left []string
 	if !ownFolder() && removeStartup() != nil {
 		left = append(left, "the startup entry")
 	}
-	keys := []string{loginKey()}
-	for id := range config.Agents {
-		keys = append(keys, webhookKey(id))
+	keys := []string{config.Login}
+	for _, agent := range config.Agents {
+		keys = append(keys, agent.webhookKey())
 	}
 	if deleteSecrets(dir, keys...) != nil {
 		left = append(left, "its secrets in the credential store")

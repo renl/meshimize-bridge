@@ -24,7 +24,7 @@ type timing struct {
 	openAfter time.Duration // Open a Codex session that hasn't started by then.
 	openBusy  time.Duration // Open it even if its last turn never ended.
 	poll      time.Duration // Ask the local Codex about a run.
-	runCap    time.Duration // Stop following a run.
+	runCap    time.Duration // Stop waiting for a run.
 	reload    time.Duration // Look for changed settings.
 }
 
@@ -42,6 +42,7 @@ var normalTiming = timing{
 // Bridge listens for notices and wakes each agent in its own app.
 type Bridge struct {
 	dir     string
+	login   string
 	api     *API
 	webhook *http.Client
 	open    func(url string) error
@@ -66,6 +67,7 @@ type worker struct {
 func newBridge(dir string, config *Config, state *State, secret string) *Bridge {
 	return &Bridge{
 		dir:     dir,
+		login:   config.Login,
 		api:     newAPI(config.Server, secret),
 		webhook: webhookClient(systemLookup),
 		open:    openURL,
@@ -76,7 +78,7 @@ func newBridge(dir string, config *Config, state *State, secret string) *Bridge 
 	}
 }
 
-var errSettingsGone = errors.New("Bridge's settings were removed")
+var errSettingsGone = errors.New("Bridge's settings were removed or replaced")
 
 // Run listens until the context ends or the owner removes this Bridge.
 func (b *Bridge) Run(ctx context.Context) error {
@@ -113,11 +115,7 @@ func (b *Bridge) Run(ctx context.Context) error {
 			retry = b.timing.retryMin
 		}
 		log.Printf("Not listening: %v", err)
-		wait := retry
-		if limited := (limitedError{}); errors.As(err, &limited) {
-			wait = max(wait, limited.after)
-		}
-		sleep(ctx, jitter(wait))
+		sleep(ctx, retryWait(retry, err))
 		retry = min(2*retry, b.timing.retryMax)
 	}
 }
@@ -236,10 +234,19 @@ func (b *Bridge) update(change func()) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	change()
-	b.saved = time.Now()
-	if err := writeJSON(statePath(b.dir), b.state); err != nil {
+	if err := b.save(); err != nil {
+		// No hint goes out until a later save works. See claim.
 		log.Printf("Couldn't save the state: %v", err)
 	}
+}
+
+// save needs the lock.
+func (b *Bridge) save() error {
+	err := writeJSON(statePath(b.dir), b.state)
+	if err == nil {
+		b.saved = time.Now()
+	}
+	return err
 }
 
 // updateAgent does nothing once the agent has left this Bridge.
@@ -276,6 +283,10 @@ func (b *Bridge) watchSettings(ctx context.Context) {
 			continue
 		}
 		last = info.ModTime()
+		if config.Login != b.login {
+			b.quit(errSettingsGone)
+			return
+		}
 		b.mu.Lock()
 		b.config = config
 		for _, w := range b.workers {
@@ -319,12 +330,8 @@ func (b *Bridge) work(ctx context.Context, id string, w *worker) {
 			}
 			if err != nil {
 				log.Printf("%s: %v", id, err)
-				wait := jitter(retry)
-				if limited := (limitedError{}); errors.As(err, &limited) {
-					wait = max(wait, limited.after)
-				}
 				b.updateAgent(id, w, func(st *AgentState) { st.Problem = err.Error() })
-				sleep(ctx, wait)
+				sleep(ctx, retryWait(retry, err))
 				retry = min(2*retry, b.timing.retryMax)
 				continue
 			}
@@ -336,7 +343,11 @@ func (b *Bridge) work(ctx context.Context, id string, w *worker) {
 	}
 }
 
-const limitProblem = "Paused by limit"
+const (
+	limitProblem = "Paused by limit"
+	// repeatWindow is how long a receiver can be expected to recognize a repeat.
+	repeatWindow = time.Hour
+)
 
 // step makes at most one check and sends at most one hint. It reports whether
 // there is more to do. An error means that the same step should be tried again.
@@ -354,6 +365,12 @@ func (b *Bridge) step(ctx context.Context, id string, w *worker) (again bool, er
 		b.follow(ctx, id, w, *now.Hint)
 		return true, nil
 	}
+	// Bridge stopped while it sent this hint. A webhook recognizes a repeat by its
+	// ID, but Codex would run it again.
+	if s := now.Sending; s != nil && (s.Session != "" || agent.Webhook == nil || time.Since(s.At) > repeatWindow) {
+		b.record(id, w, *s, s.At, false, false)
+		return true, nil
+	}
 	if agent.Paused || now.Stopped.After(agent.Resumed) {
 		return false, nil
 	}
@@ -366,67 +383,84 @@ func (b *Bridge) step(ctx context.Context, id string, w *worker) (again bool, er
 		return true, nil
 	}
 
-	waiting, err := b.api.Waiting(ctx, id, *now.Position)
-	switch {
-	case errors.Is(err, errRemoved):
-		b.quit(err)
-		return false, nil
-	case errors.Is(err, errNotSelected):
-		b.update(func() {
-			if b.workers[id] == w {
-				b.forget(id)
-			}
-		})
-		return false, nil
-	case err != nil:
-		return false, err
-	}
-	// An old position isn't a gap if Bridge was listening since.
-	gap := now.Gap || waiting.PossibleGap && time.Since(now.CaughtUp) > inboxWindow
-	if len(waiting.Messages) == 0 {
-		b.updateAgent(id, w, func(st *AgentState) {
-			st.Problem, st.Gap = "", gap
-			b.caughtUp(st, w)
-		})
-		return false, nil
+	next, more := now.Sending, true
+	if next == nil {
+		waiting, err := b.api.Waiting(ctx, id, *now.Position)
+		switch {
+		case errors.Is(err, errRemoved):
+			b.quit(err)
+			return false, nil
+		case errors.Is(err, errNotSelected):
+			b.update(func() {
+				if b.workers[id] == w {
+					b.forget(id)
+				}
+			})
+			return false, nil
+		case err != nil:
+			return false, err
+		}
+		// An old position isn't a gap if Bridge was listening since.
+		gap := now.Gap || waiting.PossibleGap && time.Since(now.CaughtUp) > inboxWindow
+		if len(waiting.Messages) == 0 {
+			b.updateAgent(id, w, func(st *AgentState) {
+				st.Problem, st.Gap = "", gap
+				b.caughtUp(st, w)
+			})
+			return false, nil
+		}
+		next = &Sending{At: time.Now(), Messages: waiting.Messages[:min(len(waiting.Messages), maxPerHint)], Gap: gap}
+		if agent.Codex != nil {
+			next.Session = agent.Codex.Session
+		}
+		more = waiting.More
 	}
 
-	messages := waiting.Messages[:min(len(waiting.Messages), maxPerHint)]
-	hint, err := newHint(id, messages, gap)
-	if err != nil {
-		return false, errors.New("Meshimize sent something Bridge can't read")
-	}
-	name := now.Name
-	err = b.send(ctx, config, agent, id, name, hint)
-	if stop := (stopError{}); errors.As(err, &stop) {
-		log.Printf("%s: stopped: %v", id, err)
-		b.updateAgent(id, w, func(st *AgentState) { st.Problem, st.Stopped = err.Error(), time.Now() })
-		return false, nil
+	err = b.send(ctx, config, agent, id, w, next)
+	if errors.Is(err, errChanged) {
+		return true, nil
 	}
 	if err != nil && !errors.Is(err, errUnclear) {
+		// This attempt didn't arrive.
+		stop := errors.As(err, &stopError{})
+		b.updateAgent(id, w, func(st *AgentState) {
+			st.Sending = now.Sending
+			if stop {
+				st.Problem, st.Stopped = err.Error(), time.Now()
+			}
+		})
+		if stop {
+			log.Printf("%s: stopped: %v", id, err)
+			return false, nil
+		}
 		return false, err
 	}
+	b.record(id, w, *next, time.Now(), err == nil, !more)
+	return more || next.Session != "", nil
+}
 
-	sent := &HintState{
-		At:       time.Now(),
-		Messages: len(messages),
-		LastID:   hint.LastID(),
-		Accepted: err == nil,
+// record saves how a hint went. The result is unknown if it wasn't accepted.
+func (b *Bridge) record(id string, w *worker, s Sending, at time.Time, accepted, caughtUp bool) {
+	last := s.Messages[len(s.Messages)-1]
+	hint := &HintState{
+		At:       at,
+		Messages: len(s.Messages),
+		LastID:   last.MessageID,
+		Accepted: accepted,
 		Run:      runNotReported,
+		Session:  s.Session,
 	}
-	if agent.Codex != nil && err == nil {
-		sent.Run, sent.Session = runWaiting, agent.Codex.Session
+	if s.Session != "" {
+		hint.Run = hint.notStarted()
 	}
-	log.Printf("%s: hint for %d messages, accepted: %t", id, len(messages), sent.Accepted)
+	log.Printf("%s: hint for %d messages, accepted: %t", id, hint.Messages, accepted)
 	b.updateAgent(id, w, func(st *AgentState) {
-		last := messages[len(messages)-1]
-		st.Position, st.Hint, st.Problem, st.Gap = &last, sent, "", false
-		st.Runs = append(recent(st.Runs), sent.At)
-		if !waiting.More {
+		st.Position, st.Hint, st.Sending, st.Problem, st.Gap = &last, hint, nil, "", false
+		st.Runs = append(recent(st.Runs), at)
+		if caughtUp {
 			b.caughtUp(st, w)
 		}
 	})
-	return waiting.More || sent.Session != "", nil
 }
 
 // caughtUp runs with the lock held. A notice that came meanwhile needs its own check.
@@ -436,31 +470,75 @@ func (b *Bridge) caughtUp(st *AgentState, w *worker) {
 	}
 }
 
-func (b *Bridge) send(ctx context.Context, config Config, agent *Agent, id, name string, hint Hint) error {
+// errChanged means that the owner changed, paused or removed the agent.
+var errChanged = errors.New("the agent changed")
+
+func (b *Bridge) send(ctx context.Context, config Config, agent *Agent, id string, w *worker, next *Sending) error {
+	hint, err := newHint(id, next.Messages, next.Gap)
+	if err != nil {
+		return errors.New("Meshimize sent something Bridge can't read")
+	}
+	// Do the slow part before the last check.
+	var codex, secret string
 	if agent.Codex != nil {
-		codex, err := findCodex(config.CodexPath)
-		if err != nil {
+		if codex, err = findCodex(config.CodexPath); err != nil {
 			return err
 		}
-		// Finish handing over a hint even if Bridge is stopping.
-		return queueCodex(context.WithoutCancel(ctx), codex, agent.Codex.Session, hint.Text(name, agent.Instruction))
-	}
-	secret, err := loadSecret(b.dir, webhookKey(id))
-	if errors.Is(err, errNoSecret) {
-		return stopError{errors.New("the webhook secret is missing. Run setup again")}
-	}
-	if err != nil {
+	} else if secret, err = loadSecret(b.dir, agent.Webhook.Key); errors.Is(err, errNoSecret) {
+		return errors.New("the webhook secret is missing. Run setup again")
+	} else if err != nil {
 		return errors.New("couldn't read the webhook secret")
+	}
+
+	agent, name, err := b.claim(ctx, agent, id, w, next)
+	if err != nil {
+		return err
+	}
+	if agent.Codex != nil {
+		return queueCodex(ctx, codex, agent.Codex.Session, hint.Text(name, agent.Instruction))
 	}
 	err = callWebhook(ctx, b.webhook, agent.Webhook.URL, secret, hint)
 	if errors.Is(err, errUnclear) {
 		sleep(ctx, b.timing.retryMin)
 		// The same webhook-id lets the receiver skip a repeat.
-		if err = callWebhook(ctx, b.webhook, agent.Webhook.URL, secret, hint); err != nil {
+		if _, _, err := b.claim(ctx, agent, id, w, next); err != nil {
 			return errUnclear
 		}
+		if callWebhook(ctx, b.webhook, agent.Webhook.URL, secret, hint) != nil {
+			return errUnclear
+		}
+		return nil
 	}
 	return err
+}
+
+// claim is the last check before a hint goes out. It reads the owner's settings
+// again, so a change that is already saved always counts. It also saves the hint,
+// so that a restart knows about it. If it can't, nothing goes out.
+func (b *Bridge) claim(ctx context.Context, agent *Agent, id string, w *worker, next *Sending) (*Agent, string, error) {
+	config, err := loadConfig(b.dir)
+	if err != nil {
+		return nil, "", errors.New("couldn't read Bridge's settings")
+	}
+	if config.Login != b.login {
+		b.quit(errSettingsGone)
+		return nil, "", errChanged
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.config = config
+	current, st := config.Agents[id], b.state.Agents[id]
+	if ctx.Err() != nil || st == nil || b.workers[id] != w || !current.sameDestination(agent) || current.Paused {
+		return nil, "", errChanged
+	}
+	before := st.Sending
+	st.Sending = next
+	if err := b.save(); err != nil {
+		st.Sending = before
+		log.Printf("Couldn't save the state: %v", err)
+		return nil, "", errors.New("couldn't save Bridge's progress. Check that the disk isn't full")
+	}
+	return current, st.Name, nil
 }
 
 func (a *Agent) limit() int {
@@ -499,8 +577,17 @@ const (
 	runUnknown     = "Unknown"
 )
 
+// notStarted is what Bridge knows before it sees the run.
+func (h *HintState) notStarted() string {
+	if h.Accepted {
+		return runWaiting
+	}
+	return runUnknown
+}
+
 // follow waits until the hint's Codex run ends, so runs don't pile up. It opens
-// the session once if the hint doesn't start.
+// the session once if the hint doesn't start. If Codex can't say how the run
+// goes, the wait still ends only after an hour.
 func (b *Bridge) follow(ctx context.Context, id string, w *worker, hint HintState) {
 	set := func(change func(*HintState)) {
 		b.updateAgent(id, w, func(st *AgentState) {
@@ -523,6 +610,10 @@ func (b *Bridge) follow(ctx context.Context, id string, w *worker, hint HintStat
 	}()
 	idleSince, failures := time.Now(), 0
 	for {
+		if !b.wakes(id, hint.Session) {
+			finish(runUnknown)
+			return
+		}
 		run, err := b.askCodex(ctx, &server, hint)
 		if ctx.Err() != nil {
 			return
@@ -531,6 +622,9 @@ func (b *Bridge) follow(ctx context.Context, id string, w *worker, hint HintStat
 			failures++
 		} else {
 			failures = 0
+		}
+		if run.Started && !hint.Accepted {
+			set(func(h *HintState) { h.Accepted = true })
 		}
 		switch run.Status {
 		case "":
@@ -544,8 +638,17 @@ func (b *Bridge) follow(ctx context.Context, id string, w *worker, hint HintStat
 			finish(runFailed)
 			return
 		}
-		if run.Started && hint.Run != runRunning {
-			set(func(h *HintState) { h.Run = runRunning })
+		seen := hint.Run
+		switch {
+		case run.Started:
+			seen = runRunning
+		case failures >= maxFailures:
+			seen = runNotReported
+		case failures == 0 && seen == runNotReported:
+			seen = hint.notStarted()
+		}
+		if seen != hint.Run {
+			set(func(h *HintState) { h.Run = seen })
 		}
 		if run.Busy {
 			idleSince = time.Now()
@@ -557,16 +660,25 @@ func (b *Bridge) follow(ctx context.Context, id string, w *worker, hint HintStat
 				log.Printf("%s: couldn't open the session: %v", id, err)
 			}
 		}
-		if failures >= 3 && late {
-			finish(runNotReported)
-			return
-		}
 		if time.Since(hint.At) >= b.timing.runCap {
-			finish(runUnknown)
+			if failures < maxFailures {
+				seen = runUnknown
+			}
+			finish(seen)
 			return
 		}
-		sleep(ctx, b.timing.poll)
+		// Each failed question starts Codex again, so ask less often.
+		sleep(ctx, b.timing.poll<<min(max(failures-maxFailures+1, 0), 3))
 	}
+}
+
+const maxFailures = 3
+
+// wakes reports whether this session is still where the agent is woken.
+func (b *Bridge) wakes(id, session string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.config.Agents[id].sameDestination(codexAt(session))
 }
 
 // askCodex keeps one app server open while a run is followed.
@@ -611,7 +723,12 @@ func sleep(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-// jitter spreads reconnects, so that many Bridges don't return at once.
-func jitter(d time.Duration) time.Duration {
-	return d/2 + time.Duration(rand.Int64N(int64(d/2)+1))
+// retryWait spreads reconnects, so that many Bridges don't return at once. It is
+// never shorter than Meshimize asked for.
+func retryWait(d time.Duration, err error) time.Duration {
+	wait := d/2 + time.Duration(rand.Int64N(int64(d/2)+1))
+	if limited := (limitedError{}); errors.As(err, &limited) {
+		wait = max(wait, limited.after)
+	}
+	return wait
 }

@@ -86,9 +86,15 @@ func fakeCodex(dir string, args []string) {
 		case "initialized":
 			continue
 		case "thread/list":
-			reply["result"] = map[string]any{"data": []codexSession{
-				{ID: sessionA, Name: "Inbox", Folder: "/work", UpdatedAt: time.Now().Unix()},
-				{ID: sessionB, Preview: "Fix\x1b[31m the build", Folder: "/work", UpdatedAt: 1},
+			readJSON(filepath.Join(dir, "mode.json"), &mode)
+			if mode.Turns == "unsupported" {
+				delete(reply, "result")
+				reply["error"] = map[string]any{"code": -32601, "message": "unknown method"}
+				break
+			}
+			reply["result"] = map[string]any{"data": []map[string]any{
+				{"id": sessionA, "name": "In\x1b[31mbox", "preview": privateText, "cwd": "/work", "updatedAt": time.Now().Unix()},
+				{"id": sessionB, "name": nil, "preview": privateText, "cwd": "/work", "updatedAt": 1},
 			}}
 		case "thread/turns/list":
 			readJSON(filepath.Join(dir, "mode.json"), &mode)
@@ -139,9 +145,12 @@ func readQueue(dir string) []queued {
 	return all
 }
 
+const privateText = "what the owner first wrote"
+
 const (
 	sessionA = "01a2b632-05b8-7f52-aec2-22e0bd4b8a11"
 	sessionB = "01a2b632-05b8-7f52-aec2-22e0bd4b8a12"
+	sessionC = "01a2b632-05b8-7f52-aec2-22e0bd4b8a13"
 )
 
 type codexApp struct {
@@ -191,8 +200,11 @@ type meshimize struct {
 	streams  map[chan string]bool
 	opened   int
 	checks   int
-	mute     bool // Accept messages without a notice.
-	failing  int  // Answer the next checks with 500.
+	mute     bool                     // Accept messages without a notice.
+	hold     map[string]chan struct{} // Answer this agent's checks only once it closes.
+	silent   bool                     // Answer nothing but 500 until the owner's approval.
+	valid    int
+	failing  int // Answer the next checks with 500.
 	name     string
 }
 
@@ -203,6 +215,8 @@ func newMeshimize(t *testing.T) *meshimize {
 		secret:   "mshb_" + strings.Repeat("s", 43),
 		approved: true,
 		name:     "Desk",
+		valid:    600,
+		hold:     map[string]chan struct{}{},
 		agents:   []NamedAgent{{agentA, "Ada"}, {agentB, "Ben"}, {agentC, "Cy"}},
 		messages: map[string][]Position{},
 		streams:  map[chan string]bool{},
@@ -224,7 +238,12 @@ func (m *meshimize) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer m.mu.Unlock()
 		m.approved = false
 		m.secret = "mshb_" + strings.Repeat("n", 43)
-		reply(201, Request{m.secret, "ABCD-EFGH", m.URL + "/bridge?code=ABCD-EFGH", 600})
+		reply(201, Request{m.secret, "ABCD-EFGH", m.URL + "/bridge?code=ABCD-EFGH", m.valid})
+		return
+	}
+	if m.silent {
+		m.mu.Unlock()
+		reply(500, map[string]string{})
 		return
 	}
 	known := m.secret != "" && r.Header.Get("Authorization") == "Bearer "+m.secret
@@ -277,6 +296,14 @@ func (m *meshimize) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 			out.Messages = append(out.Messages, p)
+		}
+		if gate := m.hold[id]; gate != nil {
+			m.mu.Unlock()
+			select {
+			case <-gate:
+			case <-r.Context().Done():
+			}
+			m.mu.Lock()
 		}
 		reply(200, out)
 	}
@@ -400,7 +427,7 @@ func startBridge(t *testing.T, dir string, change func(*Bridge)) *running {
 	must(t, err)
 	state, err := loadState(dir)
 	must(t, err)
-	secret, err := loadSecret(dir, loginKey())
+	secret, err := loadSecret(dir, config.Login)
 	must(t, err)
 	r := &running{Bridge: newBridge(dir, config, state, secret), t: t, opened: make(chan string, 10)}
 	r.timing = fast
@@ -425,17 +452,51 @@ func startBridge(t *testing.T, dir string, change func(*Bridge)) *running {
 	return r
 }
 
-// newHome saves a login and settings, as setup does.
+// newHome saves a login, webhook secrets and settings, as setup does.
 func newHome(t *testing.T, m *meshimize, agents map[string]*Agent) string {
 	t.Helper()
 	dir := t.TempDir()
 	t.Setenv("MESHIMIZE_BRIDGE_HOME", dir)
 	program, err := os.Executable()
 	must(t, err)
-	_, err = saveSecret(dir, loginKey(), m.secret)
+	login, _, err := saveSecret(dir, "login", m.secret)
 	must(t, err)
-	must(t, writeJSON(configPath(dir), Config{Server: m.URL, Name: "Desk", CodexPath: program, Agents: agents}))
+	for _, agent := range agents {
+		if agent.Webhook != nil {
+			agent.Webhook.Key, _, err = saveSecret(dir, "webhook", newWebhookSecret())
+			must(t, err)
+		}
+	}
+	must(t, writeJSON(configPath(dir), Config{Server: m.URL, Name: "Desk", Login: login, CodexPath: program, Agents: agents}))
 	return dir
+}
+
+func webhookSecret(t *testing.T, dir, agent string) string {
+	t.Helper()
+	config, err := loadConfig(dir)
+	must(t, err)
+	secret, err := loadSecret(dir, config.Agents[agent].webhookKey())
+	must(t, err)
+	return secret
+}
+
+// breakFile makes each save of a file fail until the returned function runs.
+func breakFile(t *testing.T, path string) (mend func()) {
+	t.Helper()
+	saved, err := os.ReadFile(path)
+	must(t, err)
+	for try := 0; try < 100; try++ {
+		if err = os.Remove(path); err == nil {
+			err = os.MkdirAll(filepath.Join(path, "x"), 0o700)
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	must(t, err)
+	return func() {
+		must(t, os.RemoveAll(path))
+		must(t, os.WriteFile(path, saved, 0o600))
+	}
 }
 
 func (r *running) listen() {
@@ -460,6 +521,12 @@ func (r *running) agent(id string) AgentState {
 	return AgentState{}
 }
 
+func (r *running) worker(id string) *worker {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.workers[id]
+}
+
 func (r *running) ran(id, want string) {
 	r.t.Helper()
 	eventually(r.t, "agent ran: "+want, func() bool {
@@ -476,8 +543,6 @@ func change(t *testing.T, dir string, edit func(*Config)) {
 	time.Sleep(20 * time.Millisecond) // Give the file a new time.
 	must(t, writeJSON(configPath(dir), config))
 }
-
-func codexAt(session string) *Agent { return &Agent{Codex: &Codex{Session: session}} }
 
 func must(t *testing.T, err error) {
 	t.Helper()

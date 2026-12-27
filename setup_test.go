@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -10,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/zalando/go-keyring"
 )
 
 // These tests run the commands as an owner would. The background program is a
@@ -29,7 +33,7 @@ func newOwner(t *testing.T, m *meshimize) string {
 func answer(t *testing.T, dir string, m *meshimize, args []string, lines ...string) (string, error) {
 	t.Helper()
 	var out strings.Builder
-	c := newConsole(strings.NewReader(strings.Join(lines, "\n")+"\n"), &out)
+	c := newConsole(t.Context(), strings.NewReader(strings.Join(lines, "\n")+"\n"), &out)
 	c.open = func(url string) error {
 		equal(t, "link", url, m.URL+"/bridge?code=ABCD-EFGH")
 		m.set(func() { m.approved = true })
@@ -52,13 +56,13 @@ func TestSetupThenWakeThenRemove(t *testing.T) {
 	if err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
-	for _, want := range []string{"ABCD-EFGH", "1. Inbox", "2. Fix [31m the build", "limited permissions", "whsec_", "Bridge is listening"} {
+	for _, want := range []string{"ABCD-EFGH", "1. In [31mbox", "2. Unnamed, ID ends in " + sessionB[28:], "/work", "limited permissions", "whsec_", "Bridge is listening"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("setup lacks %q:\n%s", want, out)
 		}
 	}
-	if strings.Contains(out, m.secret) {
-		t.Fatal("setup shows the login")
+	if strings.Contains(out, m.secret) || strings.Contains(out, privateText) {
+		t.Fatal("setup shows the login or text from a session")
 	}
 
 	id := m.dm(agentA)
@@ -69,20 +73,22 @@ func TestSetupThenWakeThenRemove(t *testing.T) {
 	})
 	eventually(t, "Ben's hint", func() bool { return len(h.all()) == 1 })
 	s := statusText(t, dir)
-	for _, want := range []string{"on Desk", "Listening: Yes", "Codex session Inbox", "Not set up", "Not reported"} {
+	for _, want := range []string{"on Desk", "Listening: Yes", "Codex session " + sessionA, "Not set up", "Not reported"} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("status lacks %q:\n%s", want, s)
 		}
 	}
 
 	// Only the secrets file has secrets, and only this user can read it.
-	secret, err := loadSecret(dir, webhookKey(agentB))
-	must(t, err)
+	secret := webhookSecret(t, dir, agentB)
 	for _, path := range []string{configPath(dir), statePath(dir)} {
 		var data json.RawMessage
 		must(t, readJSON(path, &data))
 		if strings.Contains(string(data), m.secret) || strings.Contains(string(data), secret) {
 			t.Fatalf("%s has a secret", path)
+		}
+		if strings.Contains(string(data), "box") || strings.Contains(string(data), privateText) {
+			t.Fatalf("%s has a session's name or text", path)
 		}
 	}
 	if info, err := os.Stat(secretsPath(dir)); err != nil || runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
@@ -105,9 +111,10 @@ func TestSetupThenWakeThenRemove(t *testing.T) {
 	equal(t, "agents", len(config.Agents), 2)
 
 	// Ben moves off his webhook, so its secret goes.
+	unused := config.Agents[agentB].webhookKey()
 	out, err = answer(t, dir, m, nil, "", "3", "3")
 	must(t, err)
-	if _, err := loadSecret(dir, webhookKey(agentB)); !errors.Is(err, errNoSecret) {
+	if _, err := loadSecret(dir, unused); !errors.Is(err, errNoSecret) {
 		t.Fatal("an unused secret is still stored")
 	}
 
@@ -144,9 +151,9 @@ func TestResumeStartsAStoppedBridge(t *testing.T) {
 	dir := newOwner(t, m)
 	program, err := os.Executable()
 	must(t, err)
-	_, err = saveSecret(dir, loginKey(), m.secret)
+	login, _, err := saveSecret(dir, "login", m.secret)
 	must(t, err)
-	must(t, writeJSON(configPath(dir), Config{Server: m.URL, CodexPath: program, Agents: map[string]*Agent{agentA: codexAt(sessionA)}}))
+	must(t, writeJSON(configPath(dir), Config{Server: m.URL, Login: login, CodexPath: program, Agents: map[string]*Agent{agentA: codexAt(sessionA)}}))
 	if out := statusText(t, dir); !strings.Contains(out, "Bridge isn't running") {
 		t.Fatal(out)
 	}
@@ -201,7 +208,7 @@ func TestSetupStopsWhenDenied(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "bridge")
 	t.Setenv("MESHIMIZE_BRIDGE_HOME", dir)
 	var out strings.Builder
-	c := newConsole(strings.NewReader(""), &out)
+	c := newConsole(t.Context(), strings.NewReader(""), &out)
 	c.open = func(string) error { m.set(func() { m.secret = "" }); return nil }
 	err := setup(t.Context(), dir, []string{"--server", m.URL}, c)
 	if err == nil || !strings.Contains(err.Error(), "denied or expired") {
@@ -212,10 +219,143 @@ func TestSetupStopsWhenDenied(t *testing.T) {
 	}
 }
 
+func TestSetupStopsWhenTheCodeExpires(t *testing.T) {
+	m := newMeshimize(t)
+	m.silent, m.valid = true, 1
+	dir := filepath.Join(t.TempDir(), "bridge")
+	t.Setenv("MESHIMIZE_BRIDGE_HOME", dir)
+	c := newConsole(t.Context(), strings.NewReader(""), &strings.Builder{})
+	c.open = func(string) error { return nil }
+	began := time.Now()
+	err := setup(t.Context(), dir, []string{"--server", m.URL}, c)
+	if err == nil || !strings.Contains(err.Error(), "denied or expired") || time.Since(began) > 10*time.Second {
+		t.Fatal(err, time.Since(began))
+	}
+}
+
+func TestSetupStopsOnCtrlC(t *testing.T) {
+	in, _, err := os.Pipe()
+	must(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	time.AfterFunc(50*time.Millisecond, cancel)
+	if _, err := newConsole(ctx, in, io.Discard).ask("?", ""); err == nil {
+		t.Fatal("no error")
+	}
+}
+
+func TestBackingOutOfAChoice(t *testing.T) {
+	m := newMeshimize(t)
+	newCodexApp(t, fakeMode{Turns: "unsupported"})
+	h := newHook(t)
+	dir := newHome(t, m, map[string]*Agent{agentA: codexAt(sessionA), agentB: h.agent()})
+	t.Setenv("REAL_BRIDGE", "1")
+	t.Cleanup(func() {
+		os.Remove(configPath(dir))
+		eventually(t, "the background program ends", func() bool { return !isRunning(dir) })
+	})
+	before, err := loadConfig(dir)
+	must(t, err)
+	// Codex can't list its sessions. Enter goes back, and Enter again keeps what was there.
+	out, err := answer(t, dir, m, nil, "1", "", "", "2", "", "", "1", "", "3")
+	if err != nil || strings.Count(out, "couldn't list your sessions") != 2 {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	after, err := loadConfig(dir)
+	must(t, err)
+	for _, id := range []string{agentA, agentB} {
+		if !after.Agents[id].sameDestination(before.Agents[id]) {
+			t.Fatalf("%s changed", id)
+		}
+	}
+	equal(t, "agents", len(after.Agents), 2)
+}
+
+func TestTheOldWebhookWorksUntilTheNewOneIsSaved(t *testing.T) {
+	m, h := newMeshimize(t), newHook(t)
+	newCodexApp(t, fakeMode{})
+	dir := newHome(t, m, map[string]*Agent{agentA: h.agent()})
+	secret := webhookSecret(t, dir, agentA)
+	files := func() string {
+		config, err := os.ReadFile(configPath(dir))
+		must(t, err)
+		secrets, err := os.ReadFile(secretsPath(dir))
+		must(t, err)
+		return string(config) + string(secrets)
+	}
+	before := files()
+
+	// Stopped after the new secret was shown, before it was confirmed.
+	var out strings.Builder
+	c := newConsole(t.Context(), strings.NewReader("2\nhttp://127.0.0.1:2/new\n"), &out)
+	if err := setup(t.Context(), dir, nil, c); err == nil || !strings.Contains(out.String(), "whsec_") {
+		t.Fatalf("%v\n%s", err, out.String())
+	}
+	equal(t, "files after stopping", files() == before, true)
+
+	// Confirmed, but the settings can't be saved.
+	mend := func() {}
+	c = newConsole(t.Context(), io.MultiReader(strings.NewReader("2\nhttp://127.0.0.1:2/new\n"), readerFunc(func(p []byte) (int, error) {
+		mend = breakFile(t, configPath(dir))
+		return copy(p, "\n"), io.EOF
+	})), &out)
+	if err := setup(t.Context(), dir, nil, c); err == nil || !strings.Contains(err.Error(), "couldn't save the settings") {
+		t.Fatalf("%v\n%s", err, out.String())
+	}
+	mend()
+	equal(t, "files after a failed save", files() == before, true)
+	equal(t, "the saved webhook's secret", webhookSecret(t, dir, agentA), secret)
+}
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
+func TestSecretsMoveBetweenTheStoreAndTheFile(t *testing.T) {
+	t.Setenv("MESHIMIZE_BRIDGE_HOME", "")
+	t.Setenv("MESHIMIZE_BRIDGE_SECRETS", "")
+	t.Cleanup(keyring.MockInit)
+	dir := t.TempDir()
+	save := func(value string, wantFile bool) string {
+		t.Helper()
+		key, inFile, err := saveSecret(dir, "login", value)
+		must(t, err)
+		equal(t, "in the file", inFile, wantFile)
+		got, err := loadSecret(dir, key)
+		must(t, err)
+		equal(t, "secret", got, value)
+		return key
+	}
+	broken := errors.New("no store")
+
+	// The store fails, then works again.
+	keyring.MockInitWithError(broken)
+	first := save("one", true)
+	keyring.MockInit()
+	second := save("two", false)
+	got, err := loadSecret(dir, first)
+	must(t, err)
+	equal(t, "the first secret", got, "one")
+	must(t, deleteSecrets(dir, first))
+	if _, err := loadSecret(dir, first); !errors.Is(err, errNoSecret) {
+		t.Fatal(err)
+	}
+
+	// It works, then fails.
+	keyring.MockInitWithError(broken)
+	third := save("three", true)
+	if err := deleteSecrets(dir, second); !errors.Is(err, broken) {
+		t.Fatalf("a secret that is still in the store: %v", err)
+	}
+	must(t, deleteSecrets(dir, third, ""))
+	if _, err := os.Stat(secretsPath(dir)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatal("the empty file is still here")
+	}
+}
+
 func TestSetupRefusesUnsafeServers(t *testing.T) {
 	t.Setenv("MESHIMIZE_BRIDGE_HOME", t.TempDir())
 	for _, server := range []string{"http://api.example.com", "api.example.com", "file:///x", "http://localhost.example.com"} {
-		c := newConsole(strings.NewReader(""), &strings.Builder{})
+		c := newConsole(t.Context(), strings.NewReader(""), &strings.Builder{})
 		if err := setup(t.Context(), t.TempDir(), []string{"--server", server}, c); err == nil || !strings.Contains(err.Error(), "https://") {
 			t.Fatalf("%s: %v", server, err)
 		}

@@ -18,13 +18,14 @@ import (
 
 // console asks questions one line at a time.
 type console struct {
+	ctx  context.Context
 	in   *bufio.Reader
 	out  io.Writer
 	open func(url string) error
 }
 
-func newConsole(in io.Reader, out io.Writer) *console {
-	return &console{bufio.NewReader(in), out, openURL}
+func newConsole(ctx context.Context, in io.Reader, out io.Writer) *console {
+	return &console{ctx, bufio.NewReader(in), out, openURL}
 }
 
 func (c *console) say(format string, args ...any) { fmt.Fprintf(c.out, format+"\n", args...) }
@@ -32,14 +33,25 @@ func (c *console) say(format string, args ...any) { fmt.Fprintf(c.out, format+"\
 // ask returns the default for an empty answer.
 func (c *console) ask(question, fallback string) (string, error) {
 	fmt.Fprint(c.out, question+" ")
-	line, err := c.in.ReadString('\n')
-	if err != nil {
-		return "", errors.New("setup stopped. Agents that were already set up are saved")
+	lines := make(chan string, 1)
+	go func() {
+		defer close(lines)
+		if line, err := c.in.ReadString('\n'); err == nil {
+			lines <- strings.TrimSpace(line)
+		}
+	}()
+	// Ctrl+C doesn't end a read on every system.
+	select {
+	case line, ok := <-lines:
+		if ok && line == "" {
+			return fallback, nil
+		}
+		if ok {
+			return line, nil
+		}
+	case <-c.ctx.Done():
 	}
-	if line = strings.TrimSpace(line); line == "" {
-		return fallback, nil
-	}
-	return line, nil
+	return "", errors.New("setup stopped. Agents that were already set up are saved")
 }
 
 // choose asks until it gets a number from 1 to count.
@@ -99,15 +111,15 @@ func setup(ctx context.Context, dir string, args []string, c *console) error {
 	}
 	config.Name = session.Name
 	for _, named := range session.Agents {
-		agent := config.Agents[named.ID]
-		if agent == nil {
-			agent = &Agent{}
+		before, agent := config.Agents[named.ID], &Agent{}
+		if before != nil {
+			*agent = *before
 		}
 		agent.Name = named.Name
 		if *limit > 0 {
 			agent.MaxPerHour = *limit
 		}
-		if err := chooseDestination(ctx, dir, config, named.ID, agent, c); err != nil {
+		if err := chooseDestination(ctx, dir, config, agent, c); err != nil {
 			return err
 		}
 		if agent.ready() {
@@ -116,9 +128,18 @@ func setup(ctx context.Context, dir string, args []string, c *console) error {
 		} else {
 			delete(config.Agents, named.ID)
 		}
-		// Save after each agent, so that stopping halfway keeps what is done.
-		if err := writeJSON(configPath(dir), config); err != nil {
-			return err
+		// Save after each agent, so that stopping halfway keeps what is done. The
+		// old webhook secret works until then.
+		unused := before.webhookKey()
+		err := writeJSON(configPath(dir), config)
+		if err != nil {
+			unused = agent.webhookKey()
+		}
+		if before.webhookKey() != agent.webhookKey() && deleteSecrets(dir, unused) != nil {
+			c.say("An unused webhook secret is still in your credential store.")
+		}
+		if err != nil {
+			return fmt.Errorf("couldn't save the settings: %w", err)
 		}
 	}
 	return finishSetup(ctx, dir, config, c)
@@ -136,7 +157,7 @@ func safeServer(address string) bool {
 
 // connect reuses a login that still works. Otherwise it asks the owner to approve a new one.
 func connect(ctx context.Context, dir string, config *Config, moved bool, c *console) (*Session, error) {
-	if secret, err := loadSecret(dir, loginKey()); err == nil && !moved {
+	if secret, err := loadSecret(dir, config.Login); err == nil && !moved {
 		session, err := newAPI(config.Server, secret).Session(ctx)
 		if err == nil && session.Status == "approved" {
 			c.say("Already connected as %s.", printable(session.Name, 80))
@@ -166,26 +187,34 @@ func connect(ctx context.Context, dir string, config *Config, moved bool, c *con
 	c.open(request.ApprovalURL) // The link is on screen if this fails.
 
 	api := newAPI(config.Server, request.Secret)
+	end := time.Now().Add(time.Duration(min(request.ExpiresIn, 3600)) * time.Second)
 	for sleep(ctx, 2*time.Second) {
+		last := time.Now().After(end)
 		session, err := api.Session(ctx)
-		if errors.Is(err, errRemoved) {
+		if errors.Is(err, errRemoved) || last && (err != nil || session.Status != "approved") {
 			return nil, errors.New("the request was denied or expired. To try again, run meshimize-bridge setup")
 		}
 		if err != nil || session.Status != "approved" {
 			continue
 		}
-		// A copy that runs with an older login has to end first.
-		inFile, err := false, stopRunning(dir)
+		before := config.Login
+		key, inFile, err := saveSecret(dir, "login", request.Secret)
 		if err == nil {
+			config.Login = key
 			err = writeJSON(configPath(dir), config)
-		}
-		if err == nil {
-			inFile, err = saveSecret(dir, loginKey(), request.Secret)
 		}
 		if err != nil {
 			// Without its login here, this Bridge would only block its agents.
-			api.Remove(ctx)
+			api.Remove(context.WithoutCancel(ctx))
+			deleteSecrets(dir, key)
 			return nil, fmt.Errorf("couldn't save the login: %w", err)
+		}
+		// A copy that runs with the older login ends when it sees the new one.
+		if err := waitStopped(dir); err != nil {
+			return nil, err
+		}
+		if deleteSecrets(dir, before) != nil {
+			c.say("The older login is still in your credential store, but it isn't used.")
 		}
 		c.say("Connected as %s.", printable(session.Name, 80))
 		if inFile {
@@ -198,40 +227,44 @@ func connect(ctx context.Context, dir string, config *Config, moved bool, c *con
 	return nil, errors.New("setup stopped")
 }
 
-func chooseDestination(ctx context.Context, dir string, config *Config, id string, agent *Agent, c *console) error {
-	c.say("Where should Bridge wake %s?", printable(agent.Name, 80))
-	c.say("  1. A Codex session")
-	c.say("  2. A webhook on this computer or your private network, such as Hermes")
-	c.say("  3. Nowhere for now")
-	count, fallback := 3, 1
-	if agent.ready() {
-		count, fallback = 4, 4
-		c.say("  4. Keep %s", agent.destination())
+// chooseDestination changes the agent only when a choice is complete.
+func chooseDestination(ctx context.Context, dir string, config *Config, agent *Agent, c *console) error {
+	for {
+		c.say("Where should Bridge wake %s?", printable(agent.Name, 80))
+		c.say("  1. A Codex session")
+		c.say("  2. A webhook on this computer or your private network, such as Hermes")
+		c.say("  3. Nowhere for now")
+		count, fallback := 3, 1
+		if agent.ready() {
+			count, fallback = 4, 4
+			c.say("  4. Keep %s", agent.destination())
+		}
+		choice, err := c.choose(count, fallback)
+		if err != nil {
+			return err
+		}
+		done := true
+		switch choice {
+		case 1:
+			done, err = chooseCodex(ctx, config, agent, c)
+		case 2:
+			done, err = chooseWebhook(dir, agent, c)
+		case 3:
+			agent.Codex, agent.Webhook = nil, nil
+		}
+		c.say("")
+		if done || err != nil {
+			return err
+		}
 	}
-	choice, err := c.choose(count, fallback)
-	if err != nil {
-		return err
-	}
-	switch choice {
-	case 1:
-		err = chooseCodex(ctx, config, agent, c)
-	case 2:
-		err = chooseWebhook(dir, id, agent, c)
-	case 3:
-		agent.Codex, agent.Webhook = nil, nil
-	}
-	if err == nil && agent.Webhook == nil {
-		err = deleteSecrets(dir, webhookKey(id))
-	}
-	c.say("")
-	return err
 }
 
-func chooseCodex(ctx context.Context, config *Config, agent *Agent, c *console) error {
+// chooseCodex reports whether the owner chose a session.
+func chooseCodex(ctx context.Context, config *Config, agent *Agent, c *console) (bool, error) {
 	path, err := findCodex(config.CodexPath)
 	if err != nil {
-		c.say("%s If it's installed, run: meshimize-bridge setup --codex <path>", sentence(err))
-		return nil
+		c.say("%s If it's installed, stop setup and run: meshimize-bridge setup --codex <path>", sentence(err))
+		return false, nil
 	}
 	sessions, err := listSessions(ctx, path)
 	if err != nil {
@@ -243,13 +276,14 @@ func chooseCodex(ctx context.Context, config *Config, agent *Agent, c *console) 
 	}
 	chosen := &Codex{}
 	for chosen.Session == "" {
-		answer, err := c.ask("Session number or ID:", "")
-		if err != nil {
-			return err
+		answer, err := c.ask("Session number or ID, or Enter to go back:", "")
+		if err != nil || answer == "" {
+			return false, err
 		}
 		if n, err := strconv.Atoi(answer); err == nil && n >= 1 && n <= len(sessions) {
-			chosen.Session, chosen.Title = sessions[n-1].ID, sessions[n-1].Title()
-		} else if sessionID.MatchString(answer) {
+			answer = sessions[n-1].ID
+		}
+		if sessionID.MatchString(answer) {
 			chosen.Session = answer
 		}
 	}
@@ -257,7 +291,7 @@ func chooseCodex(ctx context.Context, config *Config, agent *Agent, c *console) 
 	c.say("Any accepted contact can write to this agent, so use a session with limited permissions.")
 	answer, err := c.ask("If the session isn't open, may Bridge open it? This can bring Codex to the front. [Y/n]", "y")
 	if err != nil {
-		return err
+		return false, err
 	}
 	chosen.KeepClosed = strings.HasPrefix(strings.ToLower(answer), "n")
 
@@ -269,21 +303,23 @@ func chooseCodex(ctx context.Context, config *Config, agent *Agent, c *console) 
 	c.say("  %s", printable(current, 1000))
 	answer, err = c.ask(">", current)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if agent.Instruction = printable(answer, 1000); agent.Instruction == defaultInstruction {
 		agent.Instruction = ""
 	}
 	agent.Codex, agent.Webhook = chosen, nil
-	return nil
+	return true, nil
 }
 
-func chooseWebhook(dir, id string, agent *Agent, c *console) error {
+// chooseWebhook reports whether the owner set up a webhook. Nothing is stored
+// until they have confirmed that they copied the secret.
+func chooseWebhook(dir string, agent *Agent, c *console) (bool, error) {
 	address := ""
 	for address == "" {
-		answer, err := c.ask("Webhook address:", "")
-		if err != nil {
-			return err
+		answer, err := c.ask("Webhook address, or Enter to go back:", "")
+		if err != nil || answer == "" {
+			return false, err
 		}
 		if err := checkWebhookURL(answer); err != nil {
 			c.say("%s", sentence(err))
@@ -292,15 +328,18 @@ func chooseWebhook(dir, id string, agent *Agent, c *console) error {
 		address = answer
 	}
 	secret := newWebhookSecret()
-	if _, err := saveSecret(dir, webhookKey(id), secret); err != nil {
-		return fmt.Errorf("couldn't save the webhook secret: %w", err)
-	}
-	agent.Codex, agent.Webhook = nil, &Webhook{URL: address}
 	c.say("Copy this signing secret into the app that receives the webhook. Bridge won't show it again:")
 	c.say("  %s", secret)
 	c.say("That app decides what the agent does with new messages. Each wake can use paid model capacity.")
-	_, err := c.ask("Press Enter when you've copied it.", "")
-	return err
+	if _, err := c.ask("Press Enter when you've copied it.", ""); err != nil {
+		return false, err
+	}
+	key, _, err := saveSecret(dir, "webhook", secret)
+	if err != nil {
+		return false, fmt.Errorf("couldn't save the webhook secret: %w", err)
+	}
+	agent.Codex, agent.Webhook = nil, &Webhook{URL: address, Key: key}
+	return true, nil
 }
 
 func finishSetup(ctx context.Context, dir string, config *Config, c *console) error {

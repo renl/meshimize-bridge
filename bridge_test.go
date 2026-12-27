@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -18,7 +19,6 @@ func TestOneMessageWakesOnlyItsAgent(t *testing.T) {
 	m, codex := newMeshimize(t), newCodexApp(t, fakeMode{Turns: "auto"})
 	hook := newHook(t)
 	dir := newHome(t, m, map[string]*Agent{agentA: codexAt(sessionA), agentB: codexAt(sessionB), agentC: hook.agent()})
-	saveSecret(dir, webhookKey(agentC), newWebhookSecret())
 	old := m.dm(agentA) // From before the first setup.
 	b := startBridge(t, dir, nil)
 	b.listen()
@@ -230,13 +230,48 @@ func TestCodexResults(t *testing.T) {
 	}
 	t.Run("can't tell", func(t *testing.T) {
 		m, codex := newMeshimize(t), newCodexApp(t, fakeMode{Turns: "unsupported"})
+		dir := newHome(t, m, map[string]*Agent{agentA: codexAt(sessionA)})
+		b := startBridge(t, dir, func(b *Bridge) { b.timing.runCap = 4 * time.Second })
+		b.listen()
+		m.dm(agentA)
+		b.ran(agentA, runNotReported)
+		sent := b.agent(agentA).Hint.At
+		next := m.dm(agentA)
+		eventually(t, "opened", func() bool { return len(b.opened) == 1 })
+		if out := statusText(t, dir); !strings.Contains(out, "Not reported. Bridge waits up to an hour") {
+			t.Fatal(out)
+		}
+		equal(t, "hints during the wait", len(codex.hints(sessionA)), 1)
+		eventually(t, "the next hint", func() bool { return len(codex.hints(sessionA)) == 2 })
+		if waited := time.Since(sent); waited < 4*time.Second {
+			t.Fatalf("waited only %v", waited)
+		}
+		equal(t, "messages", strings.Join(codex.hints(sessionA)[1].MessageIDs, " "), next)
+	})
+	t.Run("can't tell for a while", func(t *testing.T) {
+		m, codex := newMeshimize(t), newCodexApp(t, fakeMode{Turns: "unsupported"})
 		b := startBridge(t, newHome(t, m, map[string]*Agent{agentA: codexAt(sessionA)}), nil)
 		b.listen()
 		m.dm(agentA)
 		b.ran(agentA, runNotReported)
-		equal(t, "opened", len(b.opened), 1)
+		codex.mode(fakeMode{})
+		b.ran(agentA, runWaiting)
+		codex.mode(fakeMode{Turns: "auto"})
+		b.ran(agentA, runCompleted)
+		equal(t, "hints", len(codex.hints(sessionA)), 1)
+	})
+	t.Run("another session is chosen meanwhile", func(t *testing.T) {
+		m, codex := newMeshimize(t), newCodexApp(t, fakeMode{})
+		dir := newHome(t, m, map[string]*Agent{agentA: codexAt(sessionA)})
+		b := startBridge(t, dir, nil)
+		b.listen()
 		m.dm(agentA)
-		eventually(t, "the next hint", func() bool { return len(codex.hints(sessionA)) == 2 })
+		b.ran(agentA, runWaiting)
+		change(t, dir, func(c *Config) { c.Agents[agentA] = codexAt(sessionB) })
+		id := m.dm(agentA)
+		eventually(t, "a hint in the new session", func() bool { return len(codex.hints(sessionB)) == 1 })
+		equal(t, "messages", strings.Join(codex.hints(sessionB)[0].MessageIDs, " "), id)
+		equal(t, "old session", len(codex.hints(sessionA)), 1)
 	})
 	t.Run("never ends", func(t *testing.T) {
 		m, codex := newMeshimize(t), newCodexApp(t, fakeMode{})
@@ -345,12 +380,9 @@ func webhookBridge(t *testing.T, m *meshimize, h *hook, answer func(n int, w htt
 		h.answer = answer
 	}
 	dir := newHome(t, m, map[string]*Agent{agentA: h.agent()})
-	secret := newWebhookSecret()
-	_, err := saveSecret(dir, webhookKey(agentA), secret)
-	must(t, err)
 	b := startBridge(t, dir, nil)
 	b.listen()
-	return b, dir, secret
+	return b, dir, webhookSecret(t, dir, agentA)
 }
 
 func TestWebhookIsSigned(t *testing.T) {
@@ -438,7 +470,6 @@ func TestOneFailureLeavesOthersRunning(t *testing.T) {
 	down := h.agent()
 	h.Server.Close()
 	dir := newHome(t, m, map[string]*Agent{agentA: down, agentB: codexAt(sessionB)})
-	saveSecret(dir, webhookKey(agentA), newWebhookSecret())
 	b := startBridge(t, dir, nil)
 	b.listen()
 	m.dm(agentA)
@@ -483,7 +514,184 @@ func TestWebhookAddressMustBeLocal(t *testing.T) {
 	}
 }
 
+// --- What is saved, and when ---------------------------------------------------
+
+func TestNothingGoesOutUnlessItCanBeSaved(t *testing.T) {
+	m, codex := newMeshimize(t), newCodexApp(t, fakeMode{Turns: "auto"})
+	dir := newHome(t, m, map[string]*Agent{agentA: codexAt(sessionA)})
+	b := startBridge(t, dir, nil)
+	b.listen()
+	mend := breakFile(t, statePath(dir))
+	id := m.dm(agentA)
+	eventually(t, "a problem", func() bool { return strings.Contains(b.agent(agentA).Problem, "couldn't save") })
+	equal(t, "hints", len(codex.hints(sessionA)), 0)
+	mend()
+	b.ran(agentA, runCompleted)
+	equal(t, "hints", len(codex.hints(sessionA)), 1)
+	equal(t, "messages", strings.Join(codex.hints(sessionA)[0].MessageIDs, " "), id)
+	equal(t, "problem", b.agent(agentA).Problem, "")
+}
+
+// The state can't be saved after the webhook has the hint. Bridge sends nothing
+// more, and after a restart it repeats only that hint, with the same ID.
+func TestAWebhookGetsTheSameIDAfterARestart(t *testing.T) {
+	m, h := newMeshimize(t), newHook(t)
+	dir := newHome(t, m, map[string]*Agent{agentA: h.agent()})
+	mend := func() {}
+	h.answer = func(n int, w http.ResponseWriter) {
+		if n == 1 {
+			mend = breakFile(t, statePath(dir))
+		}
+	}
+	b := startBridge(t, dir, nil)
+	b.listen()
+	first := m.dm(agentA)
+	eventually(t, "a hint", func() bool { return b.agent(agentA).Hint != nil })
+	second := m.dm(agentA)
+	eventually(t, "a problem", func() bool { return strings.Contains(b.agent(agentA).Problem, "couldn't save") })
+	equal(t, "calls while nothing can be saved", len(h.all()), 1)
+	must(t, b.stop())
+	mend()
+
+	b = startBridge(t, dir, nil)
+	eventually(t, "both messages", func() bool { s := b.agent(agentA).Hint; return s != nil && s.LastID == second })
+	time.Sleep(100 * time.Millisecond)
+	var ids []string
+	for _, r := range h.got {
+		ids = append(ids, r.Header.Get("webhook-id"))
+	}
+	equal(t, "deliveries", strings.Join(ids, " "), strings.Join([]string{first, first, second}, " "))
+	equal(t, "the repeat", h.all()[1], h.all()[0])
+}
+
+func TestAnUnclearCodexHintIsNotSentAgain(t *testing.T) {
+	for _, ran := range []bool{true, false} {
+		m, codex := newMeshimize(t), newCodexApp(t, fakeMode{})
+		dir := newHome(t, m, map[string]*Agent{agentA: codexAt(sessionA)})
+		start := Position{time.Now().Add(-time.Minute).UTC().Format(timeFormat), zeroID}
+		id := m.dm(agentA)
+		must(t, writeJSON(statePath(dir), State{Agents: map[string]*AgentState{agentA: {
+			Position: &start, CaughtUp: time.Now(),
+			Sending: &Sending{At: time.Now(), Messages: m.messages[agentA], Session: sessionA},
+		}}}))
+		if ran {
+			codex.turns(sessionA, fakeTurn(`{"message_ids":["`+id+`"]}`, "completed", true))
+		}
+		b := startBridge(t, dir, func(b *Bridge) { b.timing.runCap = 1500 * time.Millisecond })
+		b.listen()
+		if ran {
+			b.ran(agentA, runCompleted)
+			equal(t, "accepted", b.agent(agentA).Hint.Accepted, true)
+		} else {
+			b.ran(agentA, runUnknown)
+			equal(t, "accepted", b.agent(agentA).Hint.Accepted, false)
+			if out := statusText(t, dir); !strings.Contains(out, "Unknown so far") {
+				t.Fatal(out)
+			}
+		}
+		equal(t, "hints", len(codex.hints(sessionA)), 0)
+		equal(t, "position", b.agent(agentA).Position.MessageID, id)
+		next := m.dm(agentA)
+		eventually(t, "the next hint", func() bool { return len(codex.hints(sessionA)) == 1 })
+		equal(t, "messages", strings.Join(codex.hints(sessionA)[0].MessageIDs, " "), next)
+	}
+}
+
+func TestRetryWait(t *testing.T) {
+	for range 1000 {
+		if wait := retryWait(time.Second, limitedError{7 * time.Second}); wait < 7*time.Second {
+			t.Fatalf("waits only %v", wait)
+		}
+		if wait := retryWait(time.Second, errors.New("x")); wait < 500*time.Millisecond || wait > time.Second {
+			t.Fatalf("waits %v", wait)
+		}
+	}
+}
+
 // --- The owner's changes -------------------------------------------------------
+
+// Each change is made while Meshimize is still answering a check. The old session
+// must get nothing, and the other agent goes on.
+func TestAChangeDuringACheckCounts(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		make func(t *testing.T, m *meshimize, dir string)
+		then string // The session that gets the message instead.
+	}{
+		{"paused", func(t *testing.T, m *meshimize, dir string) { must(t, pause(dir, "ada", true, io.Discard)) }, ""},
+		{"another session", func(t *testing.T, m *meshimize, dir string) {
+			change(t, dir, func(c *Config) { c.Agents[agentA] = codexAt(sessionC) })
+		}, sessionC},
+		{"nowhere", func(t *testing.T, m *meshimize, dir string) {
+			change(t, dir, func(c *Config) { delete(c.Agents, agentA) })
+		}, ""},
+		{"removed from Bridge", func(t *testing.T, m *meshimize, dir string) {
+			m.setAgents(NamedAgent{agentB, "Ben"})
+		}, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			m, codex := newMeshimize(t), newCodexApp(t, fakeMode{Turns: "auto"})
+			dir := newHome(t, m, map[string]*Agent{agentA: codexAt(sessionA), agentB: codexAt(sessionB)})
+			// Bridge must not depend on noticing the changed file first.
+			b := startBridge(t, dir, func(b *Bridge) { b.timing.reload = time.Hour })
+			b.listen()
+			eventually(t, "the first checks", func() bool { return !b.agent(agentA).CaughtUp.IsZero() })
+			time.Sleep(100 * time.Millisecond)
+			gate := make(chan struct{})
+			checks := 0
+			m.set(func() { m.hold[agentA], checks = gate, m.checks })
+			m.dm(agentA)
+			eventually(t, "a check", func() bool { return m.count(func() int { return m.checks }) > checks })
+			test.make(t, m, dir)
+			close(gate)
+			m.dm(agentB)
+			b.ran(agentB, runCompleted)
+			time.Sleep(200 * time.Millisecond)
+			equal(t, "old session", len(codex.hints(sessionA)), 0)
+			if test.then != "" {
+				eventually(t, "the new session", func() bool { return len(codex.hints(test.then)) == 1 })
+			}
+		})
+	}
+	t.Run("removed and added again", func(t *testing.T) {
+		m := newMeshimize(t)
+		newCodexApp(t, fakeMode{})
+		b := startBridge(t, newHome(t, m, map[string]*Agent{agentA: codexAt(sessionA)}), nil)
+		b.listen()
+		older := b.worker(agentA)
+		m.setAgents(NamedAgent{agentB, "Ben"})
+		eventually(t, "Ada left", func() bool { return b.worker(agentA) == nil })
+		m.setAgents(NamedAgent{agentA, "Ada"})
+		eventually(t, "Ada is back", func() bool { return b.agent(agentA).Position != nil })
+		for _, w := range []*worker{older, b.worker(agentA)} {
+			_, _, err := b.claim(t.Context(), codexAt(sessionA), agentA, w, &Sending{Messages: []Position{{now(), zeroID}}})
+			equal(t, "the older check is refused", errors.Is(err, errChanged), w == older)
+		}
+	})
+	t.Run("just before Codex starts", func(t *testing.T) {
+		codex := newCodexApp(t, fakeMode{})
+		program, err := os.Executable()
+		must(t, err)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if err := queueCodex(ctx, program, sessionA, "x\n{}"); !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		equal(t, "hints", len(readQueue(codex.dir)), 0)
+	})
+}
+
+func TestANewLoginStopsTheRunningBridge(t *testing.T) {
+	m := newMeshimize(t)
+	newCodexApp(t, fakeMode{})
+	dir := newHome(t, m, map[string]*Agent{agentA: codexAt(sessionA)})
+	b := startBridge(t, dir, nil)
+	b.listen()
+	change(t, dir, func(c *Config) { c.Login = "login other" })
+	if err := b.ended(); !errors.Is(err, errSettingsGone) {
+		t.Fatal(err)
+	}
+}
 
 func TestOwnerRemovesAnAgentThenTheBridge(t *testing.T) {
 	m, codex := newMeshimize(t), newCodexApp(t, fakeMode{Turns: "auto"})

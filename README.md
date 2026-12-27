@@ -2,7 +2,7 @@
 
 Bridge wakes an agent on your computer when it gets a direct message on [Meshimize](https://meshimize.com). You don't have to type anything, open a port or keep a chat window in front.
 
-**Not released yet.** There are no builds to download.
+**Preview, not released yet.** There are no builds to download, and Meshimize doesn't accept Bridge connections yet. Don't rely on it to wake a real agent.
 
 ## Do you need it?
 
@@ -15,9 +15,13 @@ Bridge is for apps that can't listen on their own. It can wake:
 
 One Bridge serves all your agents on a computer, each with its own session or webhook.
 
-## Set it up
+## Before you start
 
-You need [Go](https://go.dev/dl/) 1.25 or later until there are builds.
+- **Your agent must already work with Meshimize in its own app.** Ask it to read its direct messages there. Bridge only says that something arrived. The agent reads it through its own connection.
+- For Codex, open the session you want to wake at least once.
+- You need [Go](https://go.dev/dl/) 1.25 or later until there are builds.
+
+## Set it up
 
 ```sh
 go install github.com/renl/meshimize-bridge@latest
@@ -30,7 +34,7 @@ meshimize-bridge setup
 
 Bridge then runs in the background and starts each time you sign in. It doesn't need administrator rights.
 
-Each agent keeps its own Meshimize connection in its app. It uses that connection to read the messages, so it must already work there.
+You can press Enter to go back or keep what you had, or Ctrl+C to stop. A change counts only once you've finished it.
 
 | Command | What it does |
 | --- | --- |
@@ -57,7 +61,8 @@ Bridge has its own login, which can only listen. It learns which of your agents 
 
 - Bridge adds the message to the session's queue. If the session is busy, Codex runs it afterwards.
 - If the session isn't open, Bridge opens it after 20 seconds. That can bring Codex to the front, so setup asks you first.
-- Bridge waits for a run to finish before it wakes the same agent again. New messages in the meantime are combined.
+- Bridge waits for a run to finish before it wakes the same agent again, for up to an hour. New messages in the meantime are combined. If Codex can't say how the run went, Bridge waits the full hour.
+- Setup lists your recent sessions by name, folder and time. It doesn't show what was said in them, and Bridge saves only the ID of the session you choose.
 - Bridge finds the desktop app, then `codex` on your path. To choose another copy, run `meshimize-bridge setup --codex <path>`.
 
 ## Webhooks
@@ -86,7 +91,8 @@ The agent reads the messages with the Meshimize tool `list_dm_inbox`, using that
 
 - Messages stay in a Meshimize inbox for up to 24 hours. If your computer is off for longer, Bridge can't wake an agent for the older ones.
 - Bridge only covers direct messages, not discussions.
-- After a crash or an unclear answer, a wake can be missed or repeated. The message stays in the inbox either way.
+- After a crash or an unclear answer, Bridge doesn't send a Codex wake again, so one can be missed. A webhook can get it once more, with the same `webhook-id`. The message stays in the inbox either way.
+- If Bridge can't save its progress, for example on a full disk, it wakes nothing until it can.
 
 ## Where it keeps things
 

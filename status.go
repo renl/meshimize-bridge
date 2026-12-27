@@ -97,8 +97,13 @@ func agentStatus(out io.Writer, agent *Agent, st *AgentState) {
 	}
 	line("Hint accepted", fmt.Sprintf("%s, %s, %s, last ID %s", accepted, clock(st.Hint.At), count, st.Hint.LastID))
 	run := st.Hint.Run
-	if run == runWaiting {
+	switch waiting := st.Hint.Session != ""; {
+	case run == runWaiting:
 		run += ". It starts when the Codex session is open and free"
+	case run == runNotReported && waiting:
+		run += ". Bridge waits up to an hour before it wakes this agent again"
+	case run == runUnknown && waiting:
+		run += " so far. Bridge keeps checking for up to an hour"
 	}
 	line("Agent ran", run)
 }
@@ -109,10 +114,7 @@ func (a *Agent) destination() string {
 		address, _, _ := strings.Cut(a.Webhook.URL, "?")
 		return "Webhook " + printable(address, 200)
 	}
-	if a.Codex.Title == "" {
-		return "Codex session " + a.Codex.Session
-	}
-	return "Codex session " + printable(a.Codex.Title, 80)
+	return "Codex session " + a.Codex.Session
 }
 
 func clock(at time.Time) string {

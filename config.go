@@ -13,6 +13,7 @@ import (
 type Config struct {
 	Server    string            `json:"server"`
 	Name      string            `json:"name"`
+	Login     string            `json:"login"` // Where the login is stored, not the login.
 	CodexPath string            `json:"codex_path,omitempty"`
 	Agents    map[string]*Agent `json:"agents"`
 }
@@ -29,15 +30,37 @@ type Agent struct {
 	Resumed time.Time `json:"resumed,omitzero"`
 }
 
+// Codex holds only the session's ID. Its name can repeat what was said in it.
 type Codex struct {
 	Session string `json:"session"`
-	Title   string `json:"title,omitempty"`
 	// KeepClosed stops Bridge from opening the session when it isn't open.
 	KeepClosed bool `json:"keep_closed,omitempty"`
 }
 
 type Webhook struct {
 	URL string `json:"url"`
+	Key string `json:"key"` // Where the signing secret is stored, not the secret.
+}
+
+func (a *Agent) webhookKey() string {
+	if a == nil || a.Webhook == nil {
+		return ""
+	}
+	return a.Webhook.Key
+}
+
+func codexAt(session string) *Agent { return &Agent{Codex: &Codex{Session: session}} }
+
+func (a *Agent) sameDestination(b *Agent) bool {
+	switch {
+	case a == nil || b == nil:
+		return false
+	case a.Codex != nil && b.Codex != nil:
+		return a.Codex.Session == b.Codex.Session
+	case a.Webhook != nil && b.Webhook != nil:
+		return *a.Webhook == *b.Webhook
+	}
+	return false
 }
 
 const (
@@ -63,11 +86,20 @@ type AgentState struct {
 	// Gap is a possible gap that no hint has reported yet.
 	Gap  bool        `json:"gap,omitempty"`
 	Runs []time.Time `json:"runs,omitempty"`
-	Hint *HintState  `json:"hint,omitempty"`
+	// Sending is a hint without a saved result. The app may already have it.
+	Sending *Sending   `json:"sending,omitempty"`
+	Hint    *HintState `json:"hint,omitempty"`
 	// Problem is why the next hint isn't out yet.
 	Problem string `json:"problem,omitempty"`
 	// Stopped is when an error stopped this agent until the owner resumes it.
 	Stopped time.Time `json:"stopped,omitzero"`
+}
+
+type Sending struct {
+	At       time.Time  `json:"at"`
+	Messages []Position `json:"messages"`
+	Gap      bool       `json:"gap,omitempty"`
+	Session  string     `json:"session,omitempty"` // Empty for a webhook.
 }
 
 type HintState struct {
