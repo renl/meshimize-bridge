@@ -145,7 +145,7 @@ func TestHourlyLimit(t *testing.T) {
 	second = m.dm(agentA)
 	time.Sleep(150 * time.Millisecond)
 	equal(t, "hints at the limit", len(codex.hints(sessionA)), 2)
-	if out := statusText(t, dir); !strings.Contains(out, "Paused by limit") {
+	if out := statusText(t, dir); !strings.Contains(out, "Paused by limit: Until") {
 		t.Fatal(out)
 	}
 

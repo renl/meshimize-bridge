@@ -64,7 +64,7 @@ func listening(state *State, running bool) string {
 }
 
 func agentStatus(out io.Writer, agent *Agent, st *AgentState) {
-	line := func(name, value string) { fmt.Fprintf(out, "  %-15s%s\n", name+":", value) }
+	line := func(name, value string) { fmt.Fprintf(out, "  %-14s %s\n", name+":", value) }
 	if agent == nil || !agent.ready() {
 		fmt.Fprintln(out, "  Not set up. Run meshimize-bridge setup")
 		return
