@@ -366,8 +366,8 @@ func (b *Bridge) step(ctx context.Context, id string, w *worker) (again bool, er
 		return true, nil
 	}
 	// Bridge stopped while it sent this hint. A webhook recognizes a repeat by its
-	// ID, but Codex would run it again.
-	if s := now.Sending; s != nil && (s.Session != "" || agent.Webhook == nil || time.Since(s.At) > repeatWindow) {
+	// ID, so it gets one. Codex would run it again.
+	if s := now.Sending; s != nil && (s.Session != "" || agent.Webhook == nil || s.Repeated || time.Since(s.At) > repeatWindow) {
 		b.record(id, w, *s, s.At, false, false)
 		return true, nil
 	}
@@ -414,11 +414,16 @@ func (b *Bridge) step(ctx context.Context, id string, w *worker) (again bool, er
 			next.Session = agent.Codex.Session
 		}
 		more = waiting.More
+	} else {
+		next = next.repeat()
 	}
 
 	err = b.send(ctx, config, agent, id, w, next)
 	if errors.Is(err, errChanged) {
 		return true, nil
+	}
+	if errors.Is(err, errUnclear) && ctx.Err() != nil {
+		return false, nil // Bridge is stopping. The next start settles the saved hint.
 	}
 	if err != nil && !errors.Is(err, errUnclear) {
 		// This attempt didn't arrive.
@@ -498,18 +503,24 @@ func (b *Bridge) send(ctx context.Context, config Config, agent *Agent, id strin
 		return queueCodex(ctx, codex, agent.Codex.Session, hint.Text(name, agent.Instruction))
 	}
 	err = callWebhook(ctx, b.webhook, agent.Webhook.URL, secret, hint)
-	if errors.Is(err, errUnclear) {
-		sleep(ctx, b.timing.retryMin)
-		// The same webhook-id lets the receiver skip a repeat.
-		if _, _, err := b.claim(ctx, agent, id, w, next); err != nil {
-			return errUnclear
-		}
-		if callWebhook(ctx, b.webhook, agent.Webhook.URL, secret, hint) != nil {
-			return errUnclear
-		}
-		return nil
+	if !errors.Is(err, errUnclear) || next.Repeated {
+		return err
 	}
-	return err
+	sleep(ctx, b.timing.retryMin)
+	if _, _, err := b.claim(ctx, agent, id, w, next.repeat()); err != nil {
+		return errUnclear
+	}
+	if callWebhook(ctx, b.webhook, agent.Webhook.URL, secret, hint) != nil {
+		return errUnclear
+	}
+	return nil
+}
+
+// repeat is the same hint, marked so that it can't go out a third time. The same
+// webhook-id lets the receiver skip it.
+func (s Sending) repeat() *Sending {
+	s.Repeated = true
+	return &s
 }
 
 // claim is the last check before a hint goes out. It reads the owner's settings
@@ -654,7 +665,7 @@ func (b *Bridge) follow(ctx context.Context, id string, w *worker, hint HintStat
 			idleSince = time.Now()
 		}
 		late := time.Since(idleSince) >= b.timing.openAfter || time.Since(hint.At) >= b.timing.openBusy
-		if late && !run.Started && !hint.Opened && !b.keepClosed(id) {
+		if late && !run.Started && !hint.Opened && b.mayOpen(ctx, id, w, hint.Session) {
 			set(func(h *HintState) { h.Opened = true })
 			if err := b.open("codex://threads/" + hint.Session); err != nil {
 				log.Printf("%s: couldn't open the session: %v", id, err)
@@ -704,11 +715,17 @@ func (b *Bridge) askCodex(ctx context.Context, server **appServer, hint HintStat
 	return run, err
 }
 
-func (b *Bridge) keepClosed(id string) bool {
+// mayOpen reads the owner's settings again, because they can change while Codex answers.
+func (b *Bridge) mayOpen(ctx context.Context, id string, w *worker, session string) bool {
+	config, err := loadConfig(b.dir)
+	if err != nil || config.Login != b.login {
+		return false
+	}
+	agent := config.Agents[id]
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	agent := b.config.Agents[id]
-	return agent == nil || agent.Codex == nil || agent.Codex.KeepClosed
+	return ctx.Err() == nil && b.workers[id] == w &&
+		agent.sameDestination(codexAt(session)) && !agent.Paused && !agent.Codex.KeepClosed
 }
 
 // sleep reports whether the whole time passed.

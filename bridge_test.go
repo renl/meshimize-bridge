@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -564,6 +565,107 @@ func TestAWebhookGetsTheSameIDAfterARestart(t *testing.T) {
 	equal(t, "the repeat", h.all()[1], h.all()[0])
 }
 
+// Bridge can die at any moment. Each start here uses what was saved when the
+// webhook got the hint, and each answer is unclear.
+func TestAnUnclearWebhookHintGoesOutTwiceAtMost(t *testing.T) {
+	m, h := newMeshimize(t), newHook(t)
+	dir := newHome(t, m, map[string]*Agent{agentA: h.agent()})
+	var saved [][]byte
+	unclear := func(_ int, w http.ResponseWriter) {
+		state, _ := os.ReadFile(statePath(dir))
+		saved = append(saved, state)
+		w.WriteHeader(500)
+	}
+	h.answer = unclear
+	settled := func(b *running, id string, calls int) {
+		t.Helper()
+		eventually(t, "a result", func() bool { s := b.agent(agentA); return s.Hint != nil && s.Hint.LastID == id })
+		time.Sleep(100 * time.Millisecond)
+		equal(t, "calls", len(h.all()), calls)
+		equal(t, "accepted", b.agent(agentA).Hint.Accepted, false)
+		equal(t, "position", b.agent(agentA).Position.MessageID, id)
+		if out := statusText(t, dir); !strings.Contains(out, "Hint accepted: Unknown") {
+			t.Fatal(out)
+		}
+	}
+	b := startBridge(t, dir, nil)
+	b.listen()
+	id := m.dm(agentA)
+	settled(b, id, 2)
+	must(t, b.stop())
+	restart := func(state []byte, calls int) *running {
+		t.Helper()
+		must(t, os.WriteFile(statePath(dir), state, 0o600))
+		b := startBridge(t, dir, nil)
+		settled(b, id, calls)
+		return b
+	}
+
+	// It died after the first call: one more. After any second call: none.
+	must(t, restart(saved[0], 3).stop())
+	must(t, restart(saved[2], 3).stop())
+	b = restart(saved[1], 3)
+	for _, r := range h.got {
+		equal(t, "id", r.Header.Get("webhook-id"), id)
+	}
+
+	// The next message isn't held up.
+	h.mu.Lock()
+	h.answer = func(int, http.ResponseWriter) {}
+	h.mu.Unlock()
+	next := m.dm(agentA)
+	eventually(t, "the next hint", func() bool { s := b.agent(agentA).Hint; return s.LastID == next && s.Accepted })
+	equal(t, "calls", len(h.all()), 4)
+}
+
+// A webhook that refuses the connection didn't get the hint, so that isn't the repeat.
+func TestARefusedConnectionIsNotTheRepeat(t *testing.T) {
+	m, h := newMeshimize(t), newHook(t)
+	dir := newHome(t, m, map[string]*Agent{agentA: h.agent()})
+	start := Position{time.Now().Add(-time.Minute).UTC().Format(timeFormat), zeroID}
+	id := m.dm(agentA)
+	must(t, writeJSON(statePath(dir), State{Agents: map[string]*AgentState{agentA: {
+		Position: &start, CaughtUp: time.Now(), Sending: &Sending{At: time.Now(), Messages: m.messages[agentA]},
+	}}}))
+	down := true
+	b := startBridge(t, dir, func(b *Bridge) {
+		b.webhook = webhookClient(func(context.Context, string) ([]netip.Addr, error) {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			if down {
+				return nil, errors.New("down")
+			}
+			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+		})
+	})
+	eventually(t, "a problem", func() bool { return b.agent(agentA).Problem != "" })
+	b.mu.Lock()
+	down = false
+	b.mu.Unlock()
+	eventually(t, "accepted", func() bool { s := b.agent(agentA).Hint; return s != nil && s.Accepted && s.LastID == id })
+	equal(t, "calls", len(h.all()), 1)
+}
+
+func TestStoppingDuringAWebhookCallLeavesTheRepeat(t *testing.T) {
+	m, h := newMeshimize(t), newHook(t)
+	dir := newHome(t, m, map[string]*Agent{agentA: h.agent()})
+	release := make(chan struct{})
+	h.answer = func(n int, w http.ResponseWriter) {
+		if n == 1 {
+			<-release
+		}
+	}
+	b := startBridge(t, dir, nil)
+	b.listen()
+	id := m.dm(agentA)
+	eventually(t, "a call", func() bool { return len(h.all()) == 1 })
+	must(t, b.stop())
+	close(release)
+	b = startBridge(t, dir, nil)
+	eventually(t, "accepted", func() bool { s := b.agent(agentA).Hint; return s != nil && s.Accepted && s.LastID == id })
+	equal(t, "calls", len(h.all()), 2)
+}
+
 func TestAnUnclearCodexHintIsNotSentAgain(t *testing.T) {
 	for _, ran := range []bool{true, false} {
 		m, codex := newMeshimize(t), newCodexApp(t, fakeMode{})
@@ -679,6 +781,36 @@ func TestAChangeDuringACheckCounts(t *testing.T) {
 		}
 		equal(t, "hints", len(readQueue(codex.dir)), 0)
 	})
+}
+
+// Codex answers slowly, and the owner makes a change meanwhile.
+func TestAChangeWhileCodexAnswersKeepsTheSessionClosed(t *testing.T) {
+	for name, edit := range map[string]func(*Config){
+		"another session": func(c *Config) { c.Agents[agentA] = codexAt(sessionC) },
+		"nowhere":         func(c *Config) { delete(c.Agents, agentA) },
+		"paused":          func(c *Config) { c.Agents[agentA].Paused = true },
+		"keep closed":     func(c *Config) { c.Agents[agentA].Codex.KeepClosed = true },
+		"no change":       func(*Config) {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, codex := newMeshimize(t), newCodexApp(t, fakeMode{Slow: true})
+			dir := newHome(t, m, map[string]*Agent{agentA: codexAt(sessionA)})
+			// Bridge must not depend on noticing the changed file first.
+			b := startBridge(t, dir, func(b *Bridge) { b.timing.reload, b.timing.openAfter = time.Hour, 0 })
+			t.Cleanup(func() { os.WriteFile(filepath.Join(codex.dir, "answer"), nil, 0o600) })
+			b.listen()
+			m.dm(agentA)
+			eventually(t, "a question", func() bool { return exists(filepath.Join(codex.dir, "asked")) })
+			change(t, dir, edit)
+			must(t, os.WriteFile(filepath.Join(codex.dir, "answer"), nil, 0o600))
+			time.Sleep(300 * time.Millisecond)
+			want := 0
+			if name == "no change" {
+				want = 1
+			}
+			equal(t, "opened", len(b.opened), want)
+		})
+	}
 }
 
 func TestANewLoginStopsTheRunningBridge(t *testing.T) {

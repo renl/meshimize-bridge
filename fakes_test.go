@@ -44,6 +44,8 @@ type fakeMode struct {
 	Queue string
 	// Turns is "auto", which completes each message at once, "none" or "unsupported".
 	Turns string
+	// Slow answers a question about turns only once the file "answer" is there.
+	Slow bool
 }
 
 type queued struct{ Thread, Message string }
@@ -103,6 +105,12 @@ func fakeCodex(dir string, args []string) {
 				reply["error"] = map[string]any{"code": -32601, "message": "unknown method"}
 				break
 			}
+			if mode.Slow {
+				os.WriteFile(filepath.Join(dir, "asked"), nil, 0o600)
+				for !exists(filepath.Join(dir, "answer")) {
+					time.Sleep(5 * time.Millisecond)
+				}
+			}
 			var turns []map[string]any
 			readJSON(filepath.Join(dir, "turns-"+call.Params.ThreadID+".json"), &turns)
 			if mode.Turns == "auto" {
@@ -131,6 +139,11 @@ func fakeTurn(text, status string, ended bool) map[string]any {
 		turn["completedAt"] = 1
 	}
 	return turn
+}
+
+func exists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }
 
 func readQueue(dir string) []queued {
@@ -203,6 +216,8 @@ type meshimize struct {
 	mute     bool                     // Accept messages without a notice.
 	hold     map[string]chan struct{} // Answer this agent's checks only once it closes.
 	silent   bool                     // Answer nothing but 500 until the owner's approval.
+	busy     int                      // Answer the next question about the login with 429 and this many seconds.
+	asked    []time.Time              // When each question about the login came.
 	valid    int
 	failing  int // Answer the next checks with 500.
 	name     string
@@ -262,9 +277,15 @@ func (m *meshimize) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		m.secret = ""
 		m.send("closed", map[string]any{"reason": "removed"})
 		w.WriteHeader(204)
+	case path == "" && m.busy > 0:
+		m.asked = append(m.asked, time.Now())
+		w.Header().Set("Retry-After", fmt.Sprint(m.busy))
+		m.busy = 0
+		reply(429, map[string]string{})
 	case path == "" && !m.approved:
 		reply(200, map[string]string{"status": "pending"})
 	case path == "":
+		m.asked = append(m.asked, time.Now())
 		reply(200, Session{"approved", m.name, m.agents})
 	default:
 		m.checks++

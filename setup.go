@@ -188,9 +188,14 @@ func connect(ctx context.Context, dir string, config *Config, moved bool, c *con
 
 	api := newAPI(config.Server, request.Secret)
 	end := time.Now().Add(time.Duration(min(request.ExpiresIn, 3600)) * time.Second)
-	for sleep(ctx, 2*time.Second) {
+	const pause = 2 * time.Second
+	for wait := pause; sleep(ctx, wait); {
 		last := time.Now().After(end)
 		session, err := api.Session(ctx)
+		wait = pause
+		if limited := (limitedError{}); errors.As(err, &limited) {
+			wait = max(wait, limited.after)
+		}
 		if errors.Is(err, errRemoved) || last && (err != nil || session.Status != "approved") {
 			return nil, errors.New("the request was denied or expired. To try again, run meshimize-bridge setup")
 		}
@@ -218,13 +223,17 @@ func connect(ctx context.Context, dir string, config *Config, moved bool, c *con
 		}
 		c.say("Connected as %s.", printable(session.Name, 80))
 		if inFile {
-			c.say("Bridge can't use a credential store here. The login is in a file that only you can read:")
-			c.say("  %s", secretsPath(dir))
+			c.sayInFile("login", dir)
 		}
 		c.say("")
 		return session, nil
 	}
 	return nil, errors.New("setup stopped")
+}
+
+func (c *console) sayInFile(what, dir string) {
+	c.say("Bridge can't use a credential store here. The %s is in a file that only you can read:", what)
+	c.say("  %s", secretsPath(dir))
 }
 
 // chooseDestination changes the agent only when a choice is complete.
@@ -334,9 +343,12 @@ func chooseWebhook(dir string, agent *Agent, c *console) (bool, error) {
 	if _, err := c.ask("Press Enter when you've copied it.", ""); err != nil {
 		return false, err
 	}
-	key, _, err := saveSecret(dir, "webhook", secret)
+	key, inFile, err := saveSecret(dir, "webhook", secret)
 	if err != nil {
 		return false, fmt.Errorf("couldn't save the webhook secret: %w", err)
+	}
+	if inFile {
+		c.sayInFile("signing secret", dir)
 	}
 	agent.Codex, agent.Webhook = nil, &Webhook{URL: address, Key: key}
 	return true, nil

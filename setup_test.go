@@ -233,6 +233,39 @@ func TestSetupStopsWhenTheCodeExpires(t *testing.T) {
 	}
 }
 
+func TestSetupWaitsAsLongAsMeshimizeAsks(t *testing.T) {
+	m := newMeshimize(t)
+	m.busy = 4
+	dir := t.TempDir()
+	t.Setenv("MESHIMIZE_BRIDGE_HOME", dir)
+	c := newConsole(t.Context(), strings.NewReader(""), io.Discard)
+	c.open = func(string) error { m.set(func() { m.approved = true }); return nil }
+	_, err := connect(t.Context(), dir, &Config{Server: m.URL}, true, c)
+	must(t, err)
+	equal(t, "questions", len(m.asked), 2)
+	if waited := m.asked[1].Sub(m.asked[0]); waited < 4*time.Second {
+		t.Fatalf("waited only %v", waited)
+	}
+}
+
+func TestSetupSaysWhenAWebhookSecretIsInAFile(t *testing.T) {
+	t.Setenv("MESHIMIZE_BRIDGE_HOME", "")
+	t.Setenv("MESHIMIZE_BRIDGE_SECRETS", "")
+	t.Cleanup(keyring.MockInit)
+	for _, broken := range []bool{true, false} {
+		keyring.MockInit()
+		if broken {
+			keyring.MockInitWithError(errors.New("no store"))
+		}
+		dir := t.TempDir()
+		var out strings.Builder
+		done, err := chooseWebhook(dir, &Agent{}, newConsole(t.Context(), strings.NewReader("http://127.0.0.1:2/x\n\n"), &out))
+		must(t, err)
+		equal(t, "done", done, true)
+		equal(t, "says so", strings.Contains(out.String(), "The signing secret is in a file") && strings.Contains(out.String(), secretsPath(dir)), broken)
+	}
+}
+
 func TestSetupStopsOnCtrlC(t *testing.T) {
 	in, _, err := os.Pipe()
 	must(t, err)

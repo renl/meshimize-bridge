@@ -100,6 +100,8 @@ type Sending struct {
 	Messages []Position `json:"messages"`
 	Gap      bool       `json:"gap,omitempty"`
 	Session  string     `json:"session,omitempty"` // Empty for a webhook.
+	// Repeated is set before a webhook gets the hint a second time. There is no third.
+	Repeated bool `json:"repeated,omitempty"`
 }
 
 type HintState struct {
