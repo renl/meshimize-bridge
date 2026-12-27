@@ -48,6 +48,9 @@ func addStartup(program string) error {
 	return os.WriteFile(path, []byte(launchAgent(program, os.Getenv("PATH"))), 0o644)
 }
 
+// moveStartup makes the entry start this program.
+func moveStartup(program string) error { return addStartup(program) }
+
 func launchAgent(program, path string) string {
 	escape := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
 	return `<?xml version="1.0" encoding="UTF-8"?>

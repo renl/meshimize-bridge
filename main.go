@@ -202,7 +202,7 @@ func restart(ctx context.Context, dir string, out io.Writer) error {
 	}
 	// The startup entry can still name an older copy in another folder.
 	if !ownFolder() && hasStartup() {
-		if err := addStartup(program); err != nil {
+		if err := moveStartup(program); err != nil {
 			fmt.Fprintf(out, "Bridge may not start by itself when you sign in: %v\n", err)
 		}
 	}

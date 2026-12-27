@@ -23,6 +23,15 @@ func startupFile() (string, error) {
 
 // addStartup starts Bridge at each sign-in of this user, and again if it crashes.
 func addStartup(program string) error {
+	if err := moveStartup(program); err != nil {
+		return err
+	}
+	return exec.Command("systemctl", "--user", "enable", unit).Run()
+}
+
+// moveStartup makes the entry start this program. If the owner turned the entry
+// off, it stays off.
+func moveStartup(program string) error {
 	path, err := startupFile()
 	if err != nil {
 		return err
@@ -33,10 +42,7 @@ func addStartup(program string) error {
 	if err := os.WriteFile(path, []byte(systemdUnit(program, os.Getenv("PATH"))), 0o644); err != nil {
 		return err
 	}
-	if err := exec.Command("systemctl", "--user", "daemon-reload").Run(); err != nil {
-		return err
-	}
-	return exec.Command("systemctl", "--user", "enable", unit).Run()
+	return exec.Command("systemctl", "--user", "daemon-reload").Run()
 }
 
 func systemdUnit(program, path string) string {

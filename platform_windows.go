@@ -63,6 +63,9 @@ const (
 // addStartup starts Bridge at each sign-in of this user.
 func addStartup(program string) error { return addRunValue(runKey, program) }
 
+// moveStartup makes the entry start this program.
+func moveStartup(program string) error { return addStartup(program) }
+
 func addRunValue(path, program string) error {
 	key, _, err := registry.CreateKey(registry.CURRENT_USER, path, registry.SET_VALUE)
 	if err != nil {
