@@ -1,0 +1,124 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"slices"
+	"strings"
+	"time"
+)
+
+func agentName(id string, agent *Agent, state *State) string {
+	if st := state.Agents[id]; st != nil && st.Name != "" {
+		return st.Name
+	}
+	if agent != nil && agent.Name != "" {
+		return agent.Name
+	}
+	return id
+}
+
+// status shows only what Bridge knows. It never shows a login or secret.
+func status(dir string, out io.Writer) error {
+	config, err := settings(dir)
+	if err != nil {
+		return err
+	}
+	state, err := loadState(dir)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "Meshimize Bridge %s on %s\n", version, printable(config.Name, 80))
+	fmt.Fprintf(out, "Listening: %s\n", listening(state, isRunning(dir)))
+
+	ids := slices.Collect(maps.Keys(state.Agents))
+	if len(ids) == 0 {
+		ids = slices.Collect(maps.Keys(config.Agents))
+	}
+	slices.SortFunc(ids, func(a, b string) int {
+		return strings.Compare(agentName(a, config.Agents[a], state)+a, agentName(b, config.Agents[b], state)+b)
+	})
+	for _, id := range ids {
+		fmt.Fprintf(out, "\n%s\n", printable(agentName(id, config.Agents[id], state), 80))
+		agentStatus(out, config.Agents[id], state.Agents[id])
+	}
+	return nil
+}
+
+func listening(state *State, running bool) string {
+	switch {
+	case running && !state.Listening.IsZero():
+		return "Yes, since " + clock(state.Listening)
+	case running && state.Problem != "":
+		return "No, trying again. " + sentence(errors.New(state.Problem))
+	case running:
+		return "Connecting"
+	case state.Problem == errRemoved.Error():
+		return "No. " + sentence(errRemoved) + " To set it up again, run meshimize-bridge setup"
+	case state.Problem == errReplaced.Error():
+		return "No. " + sentence(errReplaced) + " To use this one instead, run meshimize-bridge resume"
+	}
+	return "No, Bridge isn't running. To start it, run meshimize-bridge resume"
+}
+
+func agentStatus(out io.Writer, agent *Agent, st *AgentState) {
+	line := func(name, value string) { fmt.Fprintf(out, "  %-15s%s\n", name+":", value) }
+	if agent == nil || !agent.ready() {
+		fmt.Fprintln(out, "  Not set up. Run meshimize-bridge setup")
+		return
+	}
+	line("Wakes", agent.destination())
+	if st == nil {
+		st = &AgentState{}
+	}
+	switch {
+	case agent.Paused:
+		line("Paused", "Yes. To wake it again, run meshimize-bridge resume")
+	case st.Stopped.After(agent.Resumed):
+		line("Paused", sentence(errors.New(st.Problem))+" When it's fixed, run meshimize-bridge resume")
+	case st.Problem == limitProblem:
+		until := time.Now().Add(hourlyWait(st.Runs, agent.limit()))
+		line(limitProblem, fmt.Sprintf("Until %s, at %d an hour", clock(until), agent.limit()))
+	case st.Problem != "":
+		line("Trying again", sentence(errors.New(st.Problem)))
+	}
+	if st.Hint == nil {
+		line("Hint accepted", "None yet")
+		return
+	}
+	accepted, count := "Unknown", fmt.Sprintf("%d messages", st.Hint.Messages)
+	if st.Hint.Accepted {
+		accepted = "Yes"
+	}
+	if st.Hint.Messages == 1 {
+		count = "1 message"
+	}
+	line("Hint accepted", fmt.Sprintf("%s, %s, %s, last ID %s", accepted, clock(st.Hint.At), count, st.Hint.LastID))
+	run := st.Hint.Run
+	if run == runWaiting {
+		run += ". It starts when the Codex session is open and free"
+	}
+	line("Agent ran", run)
+}
+
+func (a *Agent) destination() string {
+	if a.Codex == nil {
+		// The rest of the address can hold a key.
+		address, _, _ := strings.Cut(a.Webhook.URL, "?")
+		return "Webhook " + printable(address, 200)
+	}
+	if a.Codex.Title == "" {
+		return "Codex session " + a.Codex.Session
+	}
+	return "Codex session " + printable(a.Codex.Title, 80)
+}
+
+func clock(at time.Time) string {
+	at = at.Local()
+	if at.Format(time.DateOnly) == time.Now().Format(time.DateOnly) {
+		return at.Format("15:04:05")
+	}
+	return at.Format("2 Jan 15:04")
+}

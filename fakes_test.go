@@ -1,0 +1,504 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// The test program also stands in for codex and for the installed Bridge.
+func TestMain(m *testing.M) {
+	if dir := os.Getenv("FAKE_CODEX"); dir != "" && len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "queue", "app-server":
+			fakeCodex(dir, os.Args[1:])
+			return
+		}
+	}
+	if os.Getenv("REAL_BRIDGE") != "" && len(os.Args) > 1 && !strings.HasPrefix(os.Args[1], "-test.") {
+		main()
+		return
+	}
+	log.SetOutput(io.Discard)
+	os.Exit(m.Run())
+}
+
+// --- codex -------------------------------------------------------------------
+
+type fakeMode struct {
+	// Queue is "", "refuse" or "vanish", which takes the message and dies.
+	Queue string
+	// Turns is "auto", which completes each message at once, "none" or "unsupported".
+	Turns string
+}
+
+type queued struct{ Thread, Message string }
+
+func fakeCodex(dir string, args []string) {
+	var mode fakeMode
+	readJSON(filepath.Join(dir, "mode.json"), &mode)
+	if args[0] == "queue" {
+		if mode.Queue == "refuse" {
+			fmt.Fprintln(os.Stderr, "error with", args[4])
+			os.Exit(3)
+		}
+		file, _ := os.OpenFile(filepath.Join(dir, "queue.jsonl"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		json.NewEncoder(file).Encode(queued{args[2], args[4]})
+		file.Close()
+		if mode.Queue == "vanish" {
+			if runtime.GOOS == "windows" {
+				os.Exit(0xC0000005)
+			}
+			self, _ := os.FindProcess(os.Getpid())
+			self.Kill()
+			time.Sleep(time.Minute)
+		}
+		return
+	}
+	in := bufio.NewReader(os.Stdin)
+	for {
+		line, err := in.ReadBytes('\n')
+		if err != nil {
+			return
+		}
+		var call struct {
+			ID     int
+			Method string
+			Params struct{ ThreadID string }
+		}
+		json.Unmarshal(line, &call)
+		reply := map[string]any{"id": call.ID, "result": map[string]any{}}
+		switch call.Method {
+		case "initialized":
+			continue
+		case "thread/list":
+			reply["result"] = map[string]any{"data": []codexSession{
+				{ID: sessionA, Name: "Inbox", Folder: "/work", UpdatedAt: time.Now().Unix()},
+				{ID: sessionB, Preview: "Fix\x1b[31m the build", Folder: "/work", UpdatedAt: 1},
+			}}
+		case "thread/turns/list":
+			readJSON(filepath.Join(dir, "mode.json"), &mode)
+			if mode.Turns == "unsupported" {
+				delete(reply, "result")
+				reply["error"] = map[string]any{"code": -32601, "message": "unknown method"}
+				break
+			}
+			var turns []map[string]any
+			readJSON(filepath.Join(dir, "turns-"+call.Params.ThreadID+".json"), &turns)
+			if mode.Turns == "auto" {
+				for _, q := range readQueue(dir) {
+					if q.Thread == call.Params.ThreadID {
+						turns = append(turns, fakeTurn(q.Message, "completed", true))
+					}
+				}
+				slices.Reverse(turns)
+			}
+			reply["result"] = map[string]any{"data": turns}
+		}
+		// A notification and a question in between must not confuse Bridge.
+		fmt.Println(`{"method":"thread/status/changed","params":{}}`)
+		fmt.Printf(`{"id":%d,"method":"item/commandExecution/requestApproval","params":{}}`+"\n", call.ID)
+		json.NewEncoder(os.Stdout).Encode(reply)
+	}
+}
+
+func fakeTurn(text, status string, ended bool) map[string]any {
+	turn := map[string]any{"status": status, "completedAt": nil, "items": []any{
+		map[string]any{"type": "userMessage", "content": []any{map[string]any{"type": "text", "text": text}}},
+		map[string]any{"type": "agentMessage", "text": "private answer"},
+	}}
+	if ended {
+		turn["completedAt"] = 1
+	}
+	return turn
+}
+
+func readQueue(dir string) []queued {
+	data, _ := os.ReadFile(filepath.Join(dir, "queue.jsonl"))
+	var all []queued
+	for line := range bytes.Lines(data) {
+		var q queued
+		if json.Unmarshal(line, &q) == nil {
+			all = append(all, q)
+		}
+	}
+	return all
+}
+
+const (
+	sessionA = "01a2b632-05b8-7f52-aec2-22e0bd4b8a11"
+	sessionB = "01a2b632-05b8-7f52-aec2-22e0bd4b8a12"
+)
+
+type codexApp struct {
+	t   *testing.T
+	dir string
+}
+
+func newCodexApp(t *testing.T, mode fakeMode) *codexApp {
+	c := &codexApp{t, t.TempDir()}
+	t.Setenv("FAKE_CODEX", c.dir)
+	c.mode(mode)
+	return c
+}
+
+func (c *codexApp) mode(mode fakeMode) { must(c.t, writeJSON(filepath.Join(c.dir, "mode.json"), mode)) }
+
+func (c *codexApp) turns(session string, turns ...map[string]any) {
+	must(c.t, writeJSON(filepath.Join(c.dir, "turns-"+session+".json"), turns))
+}
+
+func (c *codexApp) hints(session string) []Hint {
+	var hints []Hint
+	for _, q := range readQueue(c.dir) {
+		if q.Thread == session {
+			hints = append(hints, hintIn(c.t, q.Message))
+		}
+	}
+	return hints
+}
+
+func hintIn(t *testing.T, text string) Hint {
+	t.Helper()
+	var hint Hint
+	must(t, json.Unmarshal([]byte(text[strings.LastIndex(text, "\n")+1:]), &hint))
+	return hint
+}
+
+// --- Meshimize ---------------------------------------------------------------
+
+type meshimize struct {
+	*httptest.Server
+	mu       sync.Mutex
+	secret   string
+	approved bool
+	agents   []NamedAgent
+	messages map[string][]Position
+	streams  map[chan string]bool
+	opened   int
+	checks   int
+	mute     bool // Accept messages without a notice.
+	failing  int  // Answer the next checks with 500.
+	name     string
+}
+
+const agentA, agentB, agentC = "aaaaaaaa-0000-4000-8000-000000000001", "aaaaaaaa-0000-4000-8000-000000000002", "aaaaaaaa-0000-4000-8000-000000000003"
+
+func newMeshimize(t *testing.T) *meshimize {
+	m := &meshimize{
+		secret:   "mshb_" + strings.Repeat("s", 43),
+		approved: true,
+		name:     "Desk",
+		agents:   []NamedAgent{{agentA, "Ada"}, {agentB, "Ben"}, {agentC, "Cy"}},
+		messages: map[string][]Position{},
+		streams:  map[chan string]bool{},
+	}
+	m.Server = httptest.NewServer(m)
+	t.Cleanup(func() { m.drop(); m.Server.Close() })
+	return m
+}
+
+func (m *meshimize) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	path := strings.TrimPrefix(r.URL.Path, "/api/v1/bridge")
+	reply := func(status int, v any) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		json.NewEncoder(w).Encode(v)
+	}
+	m.mu.Lock()
+	if r.Method == "POST" && path == "" {
+		defer m.mu.Unlock()
+		m.approved = false
+		m.secret = "mshb_" + strings.Repeat("n", 43)
+		reply(201, Request{m.secret, "ABCD-EFGH", m.URL + "/bridge?code=ABCD-EFGH", 600})
+		return
+	}
+	known := m.secret != "" && r.Header.Get("Authorization") == "Bearer "+m.secret
+	if !known || !m.approved && path != "" {
+		m.mu.Unlock()
+		reply(401, map[string]string{})
+		return
+	}
+	if path == "/stream" {
+		m.stream(w, r) // Unlocks.
+		return
+	}
+	defer m.mu.Unlock()
+	switch {
+	case r.Method == "DELETE":
+		m.secret = ""
+		m.send("closed", map[string]any{"reason": "removed"})
+		w.WriteHeader(204)
+	case path == "" && !m.approved:
+		reply(200, map[string]string{"status": "pending"})
+	case path == "":
+		reply(200, Session{"approved", m.name, m.agents})
+	default:
+		m.checks++
+		if m.failing > 0 {
+			m.failing--
+			reply(500, map[string]string{})
+			return
+		}
+		id := strings.Split(path, "/")[2]
+		if !slices.ContainsFunc(m.agents, func(a NamedAgent) bool { return a.ID == id }) {
+			reply(403, map[string]string{})
+			return
+		}
+		after := Position{r.FormValue("accepted_at"), r.FormValue("message_id")}
+		out := Waiting{Messages: []Position{}}
+		at, err := time.Parse(time.RFC3339Nano, after.AcceptedAt)
+		if err != nil {
+			reply(422, map[string]string{})
+			return
+		}
+		out.PossibleGap = time.Since(at) > inboxWindow
+		for _, p := range m.messages[id] {
+			sent, _ := time.Parse(time.RFC3339Nano, p.AcceptedAt)
+			later := sent.After(at) || sent.Equal(at) && p.MessageID > after.MessageID
+			if !later || time.Since(sent) > inboxWindow {
+				continue
+			}
+			if out.More = len(out.Messages) == maxPerHint; out.More {
+				break
+			}
+			out.Messages = append(out.Messages, p)
+		}
+		reply(200, out)
+	}
+}
+
+func (m *meshimize) stream(w http.ResponseWriter, r *http.Request) {
+	events := make(chan string, 1000)
+	m.send("closed", map[string]any{"reason": "replaced"})
+	m.streams[events] = true
+	m.opened++
+	event(events, "ready", map[string]any{"now": now(), "heartbeat_ms": 200, "agents": m.agents})
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		delete(m.streams, events)
+		m.mu.Unlock()
+	}()
+	w.WriteHeader(200)
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case text, open := <-events:
+			if !open {
+				return
+			}
+			io.WriteString(w, text)
+			w.(http.Flusher).Flush()
+			if strings.HasPrefix(text, "event: closed") {
+				return
+			}
+		case <-time.After(60 * time.Millisecond):
+			io.WriteString(w, "event: heartbeat\ndata: {}\n\n")
+			w.(http.Flusher).Flush()
+		}
+	}
+}
+
+func event(to chan string, name string, data any) {
+	body, _ := json.Marshal(data)
+	to <- "event: " + name + "\ndata: " + string(body) + "\n\n"
+}
+
+// send needs the lock.
+func (m *meshimize) send(name string, data any) {
+	for s := range m.streams {
+		event(s, name, data)
+	}
+}
+
+// drop ends each stream without a word.
+func (m *meshimize) drop() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for s := range m.streams {
+		close(s)
+		delete(m.streams, s)
+	}
+}
+
+func (m *meshimize) set(change func()) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	change()
+}
+
+func (m *meshimize) setAgents(agents ...NamedAgent) {
+	m.set(func() {
+		m.agents = agents
+		m.send("agents", map[string]any{"agents": agents})
+	})
+}
+
+func now() string { return time.Now().UTC().Format(timeFormat) }
+
+var sequence int
+
+// dm accepts one message and returns its ID.
+func (m *meshimize) dm(agent string) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sequence++
+	p := Position{now(), fmt.Sprintf("dddddddd-0000-4000-8000-%012d", sequence)}
+	m.messages[agent] = append(m.messages[agent], p)
+	if !m.mute {
+		m.send("waiting", map[string]any{"agent_id": agent, "message_id": p.MessageID, "accepted_at": p.AcceptedAt})
+	}
+	return p.MessageID
+}
+
+func (m *meshimize) count(of func() int) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return of()
+}
+
+// --- Bridge ------------------------------------------------------------------
+
+var fast = timing{
+	settle:    30 * time.Millisecond,
+	retryMin:  20 * time.Millisecond,
+	retryMax:  80 * time.Millisecond,
+	openAfter: 300 * time.Millisecond,
+	openBusy:  time.Hour,
+	poll:      30 * time.Millisecond,
+	runCap:    time.Hour,
+	reload:    20 * time.Millisecond,
+}
+
+type running struct {
+	*Bridge
+	t      *testing.T
+	stop   func() error // Ends Bridge.
+	ended  func() error // Waits until Bridge ends by itself.
+	opened chan string
+}
+
+func startBridge(t *testing.T, dir string, change func(*Bridge)) *running {
+	t.Helper()
+	config, err := loadConfig(dir)
+	must(t, err)
+	state, err := loadState(dir)
+	must(t, err)
+	secret, err := loadSecret(dir, loginKey())
+	must(t, err)
+	r := &running{Bridge: newBridge(dir, config, state, secret), t: t, opened: make(chan string, 10)}
+	r.timing = fast
+	r.open = func(url string) error { r.opened <- url; return nil }
+	if change != nil {
+		change(r.Bridge)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- r.Run(ctx) }()
+	r.ended = sync.OnceValue(func() error {
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(10 * time.Second):
+			t.Error("Bridge didn't stop")
+			return nil
+		}
+	})
+	r.stop = func() error { cancel(); return r.ended() }
+	t.Cleanup(func() { r.stop() })
+	return r
+}
+
+// newHome saves a login and settings, as setup does.
+func newHome(t *testing.T, m *meshimize, agents map[string]*Agent) string {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("MESHIMIZE_BRIDGE_HOME", dir)
+	program, err := os.Executable()
+	must(t, err)
+	_, err = saveSecret(dir, loginKey(), m.secret)
+	must(t, err)
+	must(t, writeJSON(configPath(dir), Config{Server: m.URL, Name: "Desk", CodexPath: program, Agents: agents}))
+	return dir
+}
+
+func (r *running) listen() {
+	r.t.Helper()
+	eventually(r.t, "listening", func() bool {
+		s, err := loadState(r.dir)
+		return err == nil && !s.Listening.IsZero()
+	})
+}
+
+func (r *running) agent(id string) AgentState {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if st := r.state.Agents[id]; st != nil {
+		copied := *st
+		if st.Hint != nil {
+			hint := *st.Hint
+			copied.Hint = &hint
+		}
+		return copied
+	}
+	return AgentState{}
+}
+
+func (r *running) ran(id, want string) {
+	r.t.Helper()
+	eventually(r.t, "agent ran: "+want, func() bool {
+		h := r.agent(id).Hint
+		return h != nil && h.Run == want
+	})
+}
+
+func change(t *testing.T, dir string, edit func(*Config)) {
+	t.Helper()
+	config, err := loadConfig(dir)
+	must(t, err)
+	edit(config)
+	time.Sleep(20 * time.Millisecond) // Give the file a new time.
+	must(t, writeJSON(configPath(dir), config))
+}
+
+func codexAt(session string) *Agent { return &Agent{Codex: &Codex{Session: session}} }
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func eventually(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for end := time.Now().Add(15 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+		if ok() {
+			return
+		}
+	}
+	t.Fatalf("never happened: %s", what)
+}
+
+func equal[T comparable](t *testing.T, what string, got, want T) {
+	t.Helper()
+	if got != want {
+		t.Fatalf("%s: got %v, want %v", what, got, want)
+	}
+}

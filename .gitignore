@@ -1,0 +1,4 @@
+/meshimize-bridge
+*.exe
+*.test
+/dist/
