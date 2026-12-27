@@ -23,6 +23,7 @@ type timing struct {
 	retryMax  time.Duration
 	openAfter time.Duration // Open a Codex session that hasn't started by then.
 	openBusy  time.Duration // Open it even if its last turn never ended.
+	openNext  time.Duration // Open another session if the one before it still hasn't started.
 	poll      time.Duration // Ask the local Codex about a run.
 	runCap    time.Duration // Stop waiting for a run.
 	reload    time.Duration // Look for changed settings.
@@ -34,6 +35,7 @@ var normalTiming = timing{
 	retryMax:  time.Minute,
 	openAfter: 20 * time.Second,
 	openBusy:  10 * time.Minute,
+	openNext:  30 * time.Second,
 	poll:      3 * time.Second,
 	runCap:    time.Hour,
 	reload:    2 * time.Second,
@@ -55,6 +57,9 @@ type Bridge struct {
 	saved   time.Time
 	workers map[string]*worker
 	wg      sync.WaitGroup
+	// opening is the agent whose session was opened last and hasn't started yet.
+	opening  string
+	openedAt time.Time
 }
 
 type worker struct {
@@ -641,6 +646,9 @@ func (b *Bridge) follow(ctx context.Context, id string, w *worker, hint HintStat
 		} else {
 			failures = 0
 		}
+		if run.Started {
+			b.opened(id)
+		}
 		if run.Started && !hint.Accepted {
 			set(func(h *HintState) { h.Accepted = true })
 		}
@@ -672,7 +680,7 @@ func (b *Bridge) follow(ctx context.Context, id string, w *worker, hint HintStat
 			idleSince = time.Now()
 		}
 		late := time.Since(idleSince) >= b.timing.openAfter || time.Since(hint.At) >= b.timing.openBusy
-		if late && !run.Started && !hint.Opened && b.mayOpen(ctx, id, w, hint.Session) {
+		if late && !run.Started && !hint.Opened && b.mayOpen(ctx, id, w, hint.Session) && b.openTurn(id) {
 			set(func(h *HintState) { h.Opened = true })
 			if err := b.open("codex://threads/" + hint.Session); err != nil {
 				log.Printf("%s: couldn't open the session: %v", id, err)
@@ -733,6 +741,26 @@ func (b *Bridge) mayOpen(ctx context.Context, id string, w *worker, session stri
 	defer b.mu.Unlock()
 	return ctx.Err() == nil && b.workers[id] == w &&
 		agent.sameDestination(codexAt(session)) && !agent.Paused && !agent.Codex.KeepClosed
+}
+
+// openTurn lets one session open at a time. When two links arrive together, Codex
+// opens only the last one, and the other session never starts.
+func (b *Bridge) openTurn(id string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.opening != "" && b.opening != id && time.Since(b.openedAt) < b.timing.openNext {
+		return false
+	}
+	b.opening, b.openedAt = id, time.Now()
+	return true
+}
+
+func (b *Bridge) opened(id string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.opening == id {
+		b.opening = ""
+	}
 }
 
 // sleep reports whether the whole time passed.

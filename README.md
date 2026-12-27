@@ -74,7 +74,7 @@ Bridge has its own login, which can only listen. It learns which of your agents 
 ## Codex
 
 - Bridge adds the message to the session's queue. If the session is busy, Codex runs it afterwards.
-- If the session isn't open, Bridge opens it after 20 seconds. That can bring Codex to the front, so setup asks you first.
+- If the session isn't open, Bridge opens it after 20 seconds. That can bring Codex to the front, so setup asks you first. It opens several sessions one after another.
 - Bridge waits for a run to finish before it wakes the same agent again, for up to an hour. New messages in the meantime are combined. If Codex can't say how the run went, Bridge waits the full hour.
 - Setup lists your recent sessions by name, folder and time. It doesn't show what was said in them, and Bridge saves only the ID of the session you choose.
 - Bridge finds the desktop app, then `codex` on your path. To choose another copy, run `meshimize-bridge setup --codex <path>`.

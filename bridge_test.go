@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -175,19 +176,57 @@ func TestOpensAClosedSessionOnce(t *testing.T) {
 	b.listen()
 	m.dm(agentA)
 	b.ran(agentA, runWaiting)
-	equal(t, "opened early", len(b.opened), 0)
+	equal(t, "opened early", len(b.links), 0)
 	select {
-	case url := <-b.opened:
+	case url := <-b.links:
 		equal(t, "link", url, "codex://threads/"+sessionA)
 	case <-time.After(10 * time.Second):
 		t.Fatal("not opened")
 	}
 	time.Sleep(2 * fast.openAfter)
-	equal(t, "opened again", len(b.opened), 0)
+	equal(t, "opened again", len(b.links), 0)
 
 	text := readQueue(codex.dir)[0].Message
 	codex.turns(sessionA, fakeTurn(text, "completed", true))
 	b.ran(agentA, runCompleted)
+}
+
+func TestOpensClosedSessionsOneAtATime(t *testing.T) {
+	for _, starts := range []bool{true, false} {
+		t.Run(fmt.Sprintf("first starts %v", starts), func(t *testing.T) {
+			m, codex := newMeshimize(t), newCodexApp(t, fakeMode{})
+			dir := newHome(t, m, map[string]*Agent{agentA: codexAt(sessionA), agentB: codexAt(sessionB)})
+			b := startBridge(t, dir, func(b *Bridge) {
+				if !starts {
+					b.timing.openNext = 4 * fast.openAfter
+				}
+			})
+			b.listen()
+			m.dm(agentA)
+			m.dm(agentB)
+			next := func() string {
+				select {
+				case url := <-b.links:
+					return strings.TrimPrefix(url, "codex://threads/")
+				case <-time.After(10 * time.Second):
+					t.Fatal("not opened")
+					return ""
+				}
+			}
+			first := next()
+			time.Sleep(2 * fast.openAfter)
+			equal(t, "opened together", len(b.links), 0)
+			if starts {
+				queue := readQueue(codex.dir)
+				mine := queue[slices.IndexFunc(queue, func(q queued) bool { return q.Thread == first })].Message
+				codex.turns(first, fakeTurn(mine, "interrupted", false))
+			}
+			second := next()
+			equal(t, "both opened", first != second && (second == sessionA || second == sessionB), true)
+			time.Sleep(2 * fast.openAfter)
+			equal(t, "opened again", len(b.links), 0)
+		})
+	}
 }
 
 func TestLeavesABusyOrPrivateSessionAlone(t *testing.T) {
@@ -203,7 +242,7 @@ func TestLeavesABusyOrPrivateSessionAlone(t *testing.T) {
 	b.ran(agentA, runWaiting)
 	b.ran(agentB, runWaiting)
 	time.Sleep(3 * fast.openAfter)
-	equal(t, "opened", len(b.opened), 0)
+	equal(t, "opened", len(b.links), 0)
 
 	text := readQueue(codex.dir)
 	mine := text[slices.IndexFunc(text, func(q queued) bool { return q.Thread == sessionA })].Message
@@ -238,7 +277,7 @@ func TestCodexResults(t *testing.T) {
 		b.ran(agentA, runNotReported)
 		sent := b.agent(agentA).Hint.At
 		next := m.dm(agentA)
-		eventually(t, "opened", func() bool { return len(b.opened) == 1 })
+		eventually(t, "opened", func() bool { return len(b.links) == 1 })
 		if out := statusText(t, dir); !strings.Contains(out, "Not reported. Bridge waits up to an hour") {
 			t.Fatal(out)
 		}
@@ -808,7 +847,7 @@ func TestAChangeWhileCodexAnswersKeepsTheSessionClosed(t *testing.T) {
 			if name == "no change" {
 				want = 1
 			}
-			equal(t, "opened", len(b.opened), want)
+			equal(t, "opened", len(b.links), want)
 		})
 	}
 }

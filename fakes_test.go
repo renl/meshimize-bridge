@@ -429,6 +429,7 @@ var fast = timing{
 	retryMax:  80 * time.Millisecond,
 	openAfter: 300 * time.Millisecond,
 	openBusy:  time.Hour,
+	openNext:  time.Hour,
 	poll:      30 * time.Millisecond,
 	runCap:    time.Hour,
 	reload:    20 * time.Millisecond,
@@ -436,10 +437,10 @@ var fast = timing{
 
 type running struct {
 	*Bridge
-	t      *testing.T
-	stop   func() error // Ends Bridge.
-	ended  func() error // Waits until Bridge ends by itself.
-	opened chan string
+	t     *testing.T
+	stop  func() error // Ends Bridge.
+	ended func() error // Waits until Bridge ends by itself.
+	links chan string
 }
 
 func startBridge(t *testing.T, dir string, change func(*Bridge)) *running {
@@ -450,9 +451,9 @@ func startBridge(t *testing.T, dir string, change func(*Bridge)) *running {
 	must(t, err)
 	secret, err := loadSecret(dir, config.Login)
 	must(t, err)
-	r := &running{Bridge: newBridge(dir, config, state, secret), t: t, opened: make(chan string, 10)}
+	r := &running{Bridge: newBridge(dir, config, state, secret), t: t, links: make(chan string, 10)}
 	r.timing = fast
-	r.open = func(url string) error { r.opened <- url; return nil }
+	r.open = func(url string) error { r.links <- url; return nil }
 	if change != nil {
 		change(r.Bridge)
 	}
