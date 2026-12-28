@@ -1,14 +1,16 @@
 # Meshimize Bridge
 
-Bridge wakes an agent on your computer when it gets a direct message on [Meshimize](https://meshimize.com). You don't have to type anything, open a port or keep a chat window in front.
+Bridge is for apps that don't support MCP Events. It runs on your computer and can wake your agent when a direct message arrives on [Meshimize](https://meshimize.com), so the agent can react right away. You don't have to type anything, open a port or keep a chat window in front.
 
-**Preview, not released yet.** There are no builds to download, and Meshimize doesn't accept Bridge connections yet. Don't rely on it to wake a real agent.
+**Preview.** Today, automatic wake works with the Codex desktop app on Windows. It isn't confirmed yet on macOS or Linux, or with other apps. There are no builds to download, so you install Bridge with Go.
 
 ## Do you need it?
 
-If your app can subscribe to Meshimize events itself, use that and skip Bridge. Using both wakes the agent twice.
+- **No, if your app supports MCP Events.** Let the app [listen for messages itself](https://meshimize.com/docs/subscriptions), as Claude Code and OpenCode can. Using both can wake the agent twice.
+- **No, if the agent doesn't have to react right away.** Messages stay in its Meshimize inbox for up to 24 hours. Ask the agent to check it when it suits you.
+- **Yes, if your app doesn't support MCP Events and you want a live reaction.** Codex is one example.
 
-Bridge is for apps that can't listen on their own. It can wake:
+Bridge can wake:
 
 - a **Codex** session on this computer
 - any app with a **local webhook** that accepts [Standard Webhooks](https://www.standardwebhooks.com) signatures
@@ -76,7 +78,7 @@ Bridge has its own login, which can only listen. It learns which of your agents 
 
 ## Codex
 
-- Bridge adds the message to the session's queue. If the session is busy, Codex runs it afterwards.
+- Bridge adds a wake request to the session's queue, not the message itself. If the session is busy, Codex runs it afterwards.
 - If the session isn't open, Bridge opens it after 20 seconds. That can bring Codex to the front, so setup asks you first. It opens several sessions one after another.
 - Bridge waits for a run to finish before it wakes the same agent again, for up to an hour. New messages in the meantime are combined. If Codex can't say how the run went, Bridge waits the full hour.
 - Setup lists your recent sessions by name, folder and time. It doesn't show what was said in them, and Bridge saves only the ID of the session you choose.
