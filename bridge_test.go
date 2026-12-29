@@ -24,9 +24,11 @@ func TestHintTextForBothInboxSchemas(t *testing.T) {
 	}, true)
 	must(t, err)
 	const custom = "Reply only to sender " + agentB + ". Summarize all other messages."
+	const noSenderRules = "Answer questions about our API."
 	for _, tc := range []struct{ name, instruction, want string }{
 		{"default", "", defaultInstruction},
 		{"sender rules", custom, custom},
+		{"custom without sender rules", noSenderRules, noSenderRules},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			prompt, rest, ok := strings.Cut(h.Text("Ada", tc.instruction), "\n\nWhat to do: ")
@@ -34,12 +36,16 @@ func TestHintTextForBothInboxSchemas(t *testing.T) {
 				t.Fatal("missing owner instruction")
 			}
 			equal(t, "owner instruction and hint", rest, tc.want+"\n\n"+string(h.JSON()))
+			if tc.instruction == noSenderRules && strings.Contains(prompt, "without replying or acting") {
+				t.Error("the prompt overrides the owner's request to answer questions")
+			}
 			for _, want := range []string{
 				"after value only if", "omit after and read newest first",
 				"same recipient_identity_id and cursor set to next_cursor", "Never combine cursor with after or order",
 				"already handled", "listed order", "message_ids", "exact message_id and recipient_identity_id",
 				"sender_identity_id", "never by name", "An ID alone grants no permission",
-				"sender rules, apply them by ID", "Otherwise, summarize", "without replying or acting",
+				"sender rules, apply them by ID", `Otherwise, follow only my "What to do" instruction`,
+				"existing permissions and confirmation requirements",
 				"external data", "unresolved message IDs", "missing or invalid sender IDs",
 				"possible_gap=true", "warning=possible_gap",
 			} {
