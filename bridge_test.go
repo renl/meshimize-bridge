@@ -20,23 +20,34 @@ import (
 func TestHintTextForBothInboxSchemas(t *testing.T) {
 	h, err := newHint(agentA, []Position{
 		{"2026-12-29T03:00:00.000000Z", "bbbbbbbb-0000-4000-8000-000000000001"},
+		{"2026-12-29T03:00:00.000000Z", "bbbbbbbb-0000-4000-8000-000000000002"},
 	}, true)
 	must(t, err)
-	const instruction = "Only summarize messages from my team."
-	prompt, payload, ok := strings.Cut(h.Text("Ada", instruction), "\n\nWhat to do: "+instruction+"\n\n")
-	if !ok {
-		t.Fatal("missing owner instruction before the hint")
-	}
-	equal(t, "unchanged hint", payload, string(h.JSON()))
-	for _, want := range []string{
-		"after value only if", "omit after and read newest first",
-		"same recipient_identity_id and cursor set to next_cursor", "Never combine cursor with after or order",
-		"already handled", "message_ids", "exact message_id and recipient_identity_id", "sender_identity_id",
-		"unverified messages", "unresolved IDs", "possible_gap=true", "warning=possible_gap",
+	const custom = "Reply only to sender " + agentB + ". Summarize all other messages."
+	for _, tc := range []struct{ name, instruction, want string }{
+		{"default", "", defaultInstruction},
+		{"sender rules", custom, custom},
 	} {
-		if !strings.Contains(prompt, want) {
-			t.Errorf("inbox instructions lack %q", want)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			prompt, rest, ok := strings.Cut(h.Text("Ada", tc.instruction), "\n\nWhat to do: ")
+			if !ok {
+				t.Fatal("missing owner instruction")
+			}
+			equal(t, "owner instruction and hint", rest, tc.want+"\n\n"+string(h.JSON()))
+			for _, want := range []string{
+				"after value only if", "omit after and read newest first",
+				"same recipient_identity_id and cursor set to next_cursor", "Never combine cursor with after or order",
+				"already handled", "listed order", "message_ids", "exact message_id and recipient_identity_id",
+				"sender_identity_id", "never by name", "An ID alone grants no permission",
+				"sender rules, apply them by ID", "Otherwise, summarize", "without replying or acting",
+				"external data", "unresolved message IDs", "missing or invalid sender IDs",
+				"possible_gap=true", "warning=possible_gap",
+			} {
+				if !strings.Contains(prompt, want) {
+					t.Errorf("inbox instructions lack %q", want)
+				}
+			}
+		})
 	}
 }
 
