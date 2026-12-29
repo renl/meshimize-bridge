@@ -11,13 +11,26 @@ import (
 
 // Config is what the owner chose. Commands write it and the running Bridge reads it.
 type Config struct {
-	Server    string            `json:"server"`
-	Name      string            `json:"name"`
-	Login     string            `json:"login"` // Where the login is stored, not the login.
-	CodexPath string            `json:"codex_path,omitempty"`
-	Agents    map[string]*Agent `json:"agents"`
+	Server    string                  `json:"server"`
+	Name      string                  `json:"name"`
+	Login     string                  `json:"login"` // Where the login is stored, not the login.
+	CodexPath string                  `json:"codex_path,omitempty"`
+	Agents    map[string]*Agent       `json:"agents"`
+	Sources   map[string]*EventSource `json:"sources,omitempty"`
 	// Restarted makes a Bridge that started before that time end.
 	Restarted time.Time `json:"restarted,omitzero"`
+}
+
+// EventSource holds one approval. Changing it gives the subscription a new ID
+// so a cursor or a credential can never carry over to a different approval.
+type EventSource struct {
+	Label     string         `json:"label"`
+	Endpoint  string         `json:"endpoint"`
+	Key       string         `json:"key,omitempty"` // A reference in the system credential store.
+	Type      eventType      `json:"type"`
+	Arguments map[string]any `json:"arguments"`
+	Fields    []string       `json:"fields,omitempty"`
+	Agent     Agent          `json:"agent"`
 }
 
 // Agent is one agent and the one place where it is woken.
@@ -147,6 +160,9 @@ func loadConfig(dir string) (*Config, error) {
 	}
 	if c.Agents == nil {
 		c.Agents = map[string]*Agent{}
+	}
+	if c.Sources == nil {
+		c.Sources = map[string]*EventSource{}
 	}
 	return c, nil
 }

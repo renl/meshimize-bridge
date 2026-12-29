@@ -1,8 +1,8 @@
 # Meshimize Bridge
 
-Bridge is for apps that don't support MCP Events. It runs on your computer and can wake your agent when a direct message arrives on [Meshimize](https://meshimize.com), so the agent can react right away. You don't have to type anything, open a port or keep a chat window in front.
+Bridge runs on your computer. It can wake your agent when a direct message arrives on [Meshimize](https://meshimize.com). It can also connect a [standalone MCP Events source](#standalone-mcp-events) to a Codex session without a Meshimize account.
 
-**Preview.** Today, automatic wake works with the Codex desktop app on Windows. It isn't confirmed yet on macOS or Linux, or with other apps. There are no builds to download, so you install Bridge with Go.
+**Preview.** Meshimize DM wake has been verified with the Codex desktop app on Windows. Standalone MCP Events targets the same app. Compatibility with other apps, macOS and Linux is unconfirmed. There are no builds to download, so you install Bridge with Go.
 
 ## Do you need it?
 
@@ -10,7 +10,7 @@ Bridge is for apps that don't support MCP Events. It runs on your computer and c
 - **No, if the agent doesn't have to react right away.** Messages stay in its Meshimize inbox for up to 24 hours. Ask the agent to check it when it suits you.
 - **Yes, if your app doesn't support MCP Events and you want a live reaction.** Codex is one example.
 
-Bridge can wake:
+For Meshimize direct messages, Bridge can wake:
 
 - a **Codex** session on this computer
 - any app with a **local webhook** that accepts [Standard Webhooks](https://www.standardwebhooks.com) signatures
@@ -19,18 +19,23 @@ One Bridge serves all your agents on a computer, each with its own session or we
 
 ## Before you start
 
-- **Your agent must already work with Meshimize in its own app.** Ask it to read its direct messages there. Bridge only says that something arrived. The agent reads it through its own connection.
+- **For Meshimize DMs**, your agent must already work with Meshimize in its own app. Ask it to read its direct messages there. Bridge only says that something arrived. The agent reads it through its own connection.
 - For Codex, open the session you want to wake at least once.
 - You need [Go](https://go.dev/dl/) 1.25 or later. The same commands install Bridge on Windows, macOS and Linux.
 
-## Set it up
+## Install Bridge
 
 ```sh
 go install github.com/renl/meshimize-bridge@latest
-meshimize-bridge setup
 ```
 
 If your terminal can't find `meshimize-bridge`, open a new one. If it still can't on macOS or Linux, run `export PATH="$PATH:$(go env GOPATH)/bin"` and try again. Add that line to your shell's startup file to keep it.
+
+For a standalone event source, [skip Meshimize setup](#standalone-mcp-events). You can use either connection or both.
+
+## Set it up
+
+Run `meshimize-bridge setup` to connect Meshimize.
 
 1. Setup opens a page in your browser. Check that it shows the same code, choose your agents and select **Allow**.
 2. For each agent, choose a Codex session or enter a webhook address.
@@ -44,14 +49,37 @@ You can press Enter to go back or keep what you had, or Ctrl+C to stop. A change
 | --- | --- |
 | `meshimize-bridge setup` | Connects Bridge, or changes where agents are woken |
 | `meshimize-bridge status` | Shows what Bridge is doing |
-| `meshimize-bridge pause [agent]` | Stops waking one agent, or all of them |
+| `meshimize-bridge pause [agent]` | Stops waking one Meshimize agent, or all Meshimize agents |
 | `meshimize-bridge resume [agent]` | Wakes them again, and starts Bridge if it isn't running |
 | `meshimize-bridge restart` | Starts Bridge again, for example after an update |
-| `meshimize-bridge remove` | Disconnects Bridge and deletes its data |
+| `meshimize-bridge remove` | Disconnects a Meshimize-only installation and deletes its data |
 
 To add or remove agents, open **Connected apps** on the Meshimize website. To change the hourly limit, run `meshimize-bridge setup --max-per-hour 10`.
 
 On a server without a sign-in, use your service manager to run `meshimize-bridge run`.
+
+## Standalone MCP Events
+
+For example, a build monitor can notify a Codex desktop session when a job finishes. Use a session with limited permissions. Each wake uses your plan and keeps the session's normal approval rules.
+
+1. Run `meshimize-bridge setup events`. To choose a session without listing recent chats, add `--session UUID`.
+2. Give the source a label. Confirm its exact MCP endpoint and access mode before Bridge discovers events. Use HTTPS. For anonymous local tests, HTTP on a literal loopback address such as `127.0.0.1` also works.
+3. For a fixed bearer token, enter it only at the hidden prompt. This requires HTTPS and Windows Credential Manager. There is no file fallback. Keep secrets out of URLs, options, labels, filters and instructions.
+4. Choose a push event and enter its filters as a JSON object. Press Enter for `{}` when no filters are required. By default, Codex gets just the label, type, count, times and a local batch ID. You can opt in to specific non-sensitive scalar fields. Queued text can be visible to other local programs in process arguments and stays in Codex history.
+5. Choose the session, whether Bridge may open its window and what to do. The default asks for a summary. Review the choices before enabling. Bridge starts listening in the background and normally starts at sign-in.
+
+Run `meshimize-bridge status` for the source ID, connection, pending events, losses and latest batch. A queued request doesn't prove a Codex turn ran. Server data is external input and grants no permissions. Reading further details requires the session's own connection.
+
+| Command | Effect |
+| --- | --- |
+| `meshimize-bridge pause --source ID` | Stop this subscription. Already submitted turns can't be recalled. |
+| `meshimize-bridge resume --source ID` | Reconnect from saved progress where possible. If a queue result is unclear, add `--skip-uncertain` only if you accept losing that batch. |
+| `meshimize-bridge setup events --replace ID` | Review a replacement. Pending events and replay progress are discarded, even for a token change at the same URL. The new source gets a new ID and starts from now. |
+| `meshimize-bridge remove --source ID` | Remove that source, its progress and its local token. Revoke the token at the provider separately. |
+
+Bridge uses the [Events beta over 2026-07-28 Streamable HTTP](docs/architecture/integration-boundaries/mcp-events.md). It connects directly without system proxies, cookies or redirects. Standalone sources support push to Codex only. OAuth, stdio, polling and webhook delivery aren't supported for these sources.
+
+Live-only events can be missed during pauses, restarts or disconnections. Replay depends on the server's retention. Each source holds up to 100 pending events and batches up to 30 per wake. A full live-only queue drops new events and counts them in status. The default is 30 wakes per hour per source. Set a different limit during setup with `--max-per-hour N`.
 
 ## Update
 
@@ -69,7 +97,7 @@ You don't need to set it up again. Bridge keeps its approval, your agents and th
 
 ## What Bridge can see
 
-Bridge has its own login, which can only listen. It learns which of your agents has a new message, the message's ID and when it arrived. It can't read the message, see who sent it or send anything. You can remove the login at any time in **Connected apps**.
+For Meshimize, Bridge has its own login, which can only listen. It learns which of your agents has a new message, the message's ID and when it arrived. It can't read the message, see who sent it or send anything. You can remove the login at any time in **Connected apps**. Independent MCP sources keep working.
 
 ## Before you leave an agent unattended
 
@@ -78,15 +106,15 @@ Bridge has its own login, which can only listen. It learns which of your agents 
 
 ## Codex
 
-- Bridge adds a wake request to the session's queue, not the message itself. If the session is busy, Codex runs it afterwards.
-- If the session isn't open, Bridge opens it after 20 seconds. That can bring Codex to the front, so setup asks you first. It opens several sessions one after another.
+- Bridge queues a wake request. For Meshimize, the DM body stays in the inbox. For standalone events, the request includes only the approved projection. If the session is busy, Codex runs it afterwards.
+- If you allow it, Bridge opens a closed session after 20 seconds. That can bring Codex to the front. It opens several sessions one after another.
 - Bridge waits for a run to finish before it wakes the same agent again, for up to an hour. New messages in the meantime are combined. If Codex can't say how the run went, Bridge waits the full hour.
-- Setup lists your recent sessions by name, folder and time. It doesn't show what was said in them, and Bridge saves only the ID of the session you choose.
+- The session picker lists your recent sessions by name, folder and time. It doesn't show what was said in them, and Bridge saves only the ID of the session you choose.
 - Bridge finds the desktop app, then `codex` on your path. To choose another copy, run `meshimize-bridge setup --codex <path>`.
 
 ## Webhooks
 
-Bridge sends a `POST` like this:
+Bridge sends a `POST` like this for a Meshimize direct message:
 
 ```json
 {
@@ -115,15 +143,15 @@ The agent should handle matches in the listed order even when reading newest fir
 ## Limits
 
 - Messages stay in a Meshimize inbox for up to 24 hours. If your computer is off for longer, Bridge can't wake an agent for the older ones.
-- Bridge only covers direct messages, not discussions.
+- On Meshimize, Bridge only covers direct messages, not discussions.
 - After a crash or an unclear answer, Bridge doesn't send a Codex wake again, so one can be missed. A webhook can get it once more, with the same `webhook-id`. The message stays in the inbox either way.
 - If Bridge can't save its progress, for example on a full disk, it wakes nothing until it can.
 
 ## Where it keeps things
 
-Settings and progress are in `meshimize-bridge` in your user's configuration folder. The login and webhook secrets are in your system's credential store. If there is none, they are in a file that only you can read, and setup tells you.
+Settings and progress are in `meshimize-bridge` in your user's configuration folder. Meshimize login and webhook secrets use your system's credential store. If there is none, they are in a file that only you can read, and setup tells you. Standalone event tokens always require the secure store.
 
-`meshimize-bridge remove` deletes all of it, and the startup entry.
+`meshimize-bridge remove --all` removes all providers, local data and the startup entry. Revoke standalone tokens separately at their providers.
 
 ## License
 

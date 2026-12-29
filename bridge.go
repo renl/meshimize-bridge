@@ -43,23 +43,52 @@ var normalTiming = timing{
 
 // Bridge listens for notices and wakes each agent in its own app.
 type Bridge struct {
-	dir     string
-	login   string
-	api     *API
-	webhook *http.Client
-	open    func(url string) error
-	timing  timing
-	quit    context.CancelCauseFunc
+	replacedAt time.Time
+	dir        string
+	login      string
+	api        *API
+	webhook    *http.Client
+	open       func(url string) error
+	timing     timing
+	quit       context.CancelCauseFunc
 
-	mu      sync.Mutex
-	config  *Config
-	state   *State
-	saved   time.Time
-	workers map[string]*worker
-	wg      sync.WaitGroup
+	mu       sync.Mutex
+	config   *Config
+	state    *State
+	saved    time.Time
+	workers  map[string]*worker
+	wg       sync.WaitGroup
+	sessions *codexSessions
+}
+
+// Native and standalone subscriptions can target the same thread. Share only
+// destination coordination, never provider settings, progress or credentials.
+type codexSessions struct {
+	mu   sync.Mutex
+	busy map[string]chan struct{}
 	// opening is the agent whose session was opened last and hasn't started yet.
 	opening  string
 	openedAt time.Time
+}
+
+// Reserve through the observed run, not just through the queue command.
+func (s *codexSessions) reserve(ctx context.Context, session string) (func(), error) {
+	s.mu.Lock()
+	if s.busy == nil {
+		s.busy = make(map[string]chan struct{})
+	}
+	ch := s.busy[session]
+	if ch == nil {
+		ch = make(chan struct{}, 1)
+		s.busy[session] = ch
+	}
+	s.mu.Unlock()
+	select {
+	case ch <- struct{}{}:
+		return func() { <-ch }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 type worker struct {
@@ -71,15 +100,16 @@ type worker struct {
 
 func newBridge(dir string, config *Config, state *State, secret string) *Bridge {
 	return &Bridge{
-		dir:     dir,
-		login:   config.Login,
-		api:     newAPI(config.Server, secret),
-		webhook: webhookClient(systemLookup),
-		open:    openURL,
-		timing:  normalTiming,
-		config:  config,
-		state:   state,
-		workers: map[string]*worker{},
+		dir:      dir,
+		login:    config.Login,
+		api:      newAPI(config.Server, secret),
+		webhook:  webhookClient(systemLookup),
+		open:     openURL,
+		timing:   normalTiming,
+		config:   config,
+		state:    state,
+		workers:  map[string]*worker{},
+		sessions: &codexSessions{},
 	}
 }
 
@@ -104,6 +134,11 @@ func (b *Bridge) Run(ctx context.Context) error {
 		})
 		if ctx.Err() != nil {
 			err = context.Cause(ctx)
+		}
+		// The owner can resume as soon as status reports replacement,
+		// even while the old workers are still winding down.
+		if errors.Is(err, errReplaced) {
+			b.replacedAt = time.Now()
 		}
 		b.update(func() {
 			b.state.Listening, b.state.Problem = time.Time{}, err.Error()
@@ -374,6 +409,11 @@ func (b *Bridge) step(ctx context.Context, id string, w *worker) (again bool, er
 	b.mu.Unlock()
 
 	if now.Hint != nil && now.Hint.Session != "" {
+		release, err := b.sessions.reserve(ctx, now.Hint.Session)
+		if err != nil {
+			return false, err
+		}
+		defer release()
 		b.follow(ctx, id, w, *now.Hint)
 		return true, nil
 	}
@@ -430,6 +470,13 @@ func (b *Bridge) step(ctx context.Context, id string, w *worker) (again bool, er
 		next = next.repeat()
 	}
 
+	if next.Session != "" {
+		release, err := b.sessions.reserve(ctx, next.Session)
+		if err != nil {
+			return false, err
+		}
+		defer release()
+	}
 	err = b.send(ctx, config, agent, id, w, next)
 	if errors.Is(err, errChanged) {
 		return true, nil
@@ -453,6 +500,14 @@ func (b *Bridge) step(ctx context.Context, id string, w *worker) (again bool, er
 		return false, err
 	}
 	b.record(id, w, *next, time.Now(), err == nil, !more)
+	if next.Session != "" {
+		b.mu.Lock()
+		hint := st.Hint
+		b.mu.Unlock()
+		if hint != nil && hint.Session == next.Session {
+			b.follow(ctx, id, w, *hint)
+		}
+	}
 	return more || next.Session != "", nil
 }
 
@@ -612,13 +667,23 @@ func (h *HintState) notStarted() string {
 // the session once if the hint doesn't start. If Codex can't say how the run
 // goes, the wait still ends only after an hour.
 func (b *Bridge) follow(ctx context.Context, id string, w *worker, hint HintState) {
-	set := func(change func(*HintState)) {
+	b.trackRun(ctx, id, hint, func() bool {
+		return b.wakes(id, hint.Session)
+	}, func() bool {
+		return b.mayOpen(ctx, id, w, hint.Session)
+	}, func(h HintState) {
 		b.updateAgent(id, w, func(st *AgentState) {
 			if st.Hint != nil && st.Hint.LastID == hint.LastID {
-				change(st.Hint)
-				hint = *st.Hint
+				*st.Hint = h
 			}
 		})
+	})
+}
+
+func (b *Bridge) trackRun(ctx context.Context, id string, hint HintState, current, mayOpen func() bool, publish func(HintState)) {
+	set := func(change func(*HintState)) {
+		change(&hint)
+		publish(hint)
 	}
 	finish := func(result string) {
 		log.Printf("%s: agent ran: %s", id, result)
@@ -633,7 +698,7 @@ func (b *Bridge) follow(ctx context.Context, id string, w *worker, hint HintStat
 	}()
 	idleSince, failures := time.Now(), 0
 	for {
-		if !b.wakes(id, hint.Session) {
+		if !current() {
 			finish(runUnknown)
 			return
 		}
@@ -680,7 +745,7 @@ func (b *Bridge) follow(ctx context.Context, id string, w *worker, hint HintStat
 			idleSince = time.Now()
 		}
 		late := time.Since(idleSince) >= b.timing.openAfter || time.Since(hint.At) >= b.timing.openBusy
-		if late && !run.Started && !hint.Opened && b.mayOpen(ctx, id, w, hint.Session) && b.openTurn(id) {
+		if late && !run.Started && !hint.Opened && mayOpen() && b.openTurn(id) {
 			set(func(h *HintState) { h.Opened = true })
 			if err := b.open("codex://threads/" + hint.Session); err != nil {
 				log.Printf("%s: couldn't open the session: %v", id, err)
@@ -746,20 +811,22 @@ func (b *Bridge) mayOpen(ctx context.Context, id string, w *worker, session stri
 // openTurn lets one session open at a time. When two links arrive together, Codex
 // opens only the last one, and the other session never starts.
 func (b *Bridge) openTurn(id string) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.opening != "" && b.opening != id && time.Since(b.openedAt) < b.timing.openNext {
+	s := b.sessions
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.opening != "" && s.opening != id && time.Since(s.openedAt) < b.timing.openNext {
 		return false
 	}
-	b.opening, b.openedAt = id, time.Now()
+	s.opening, s.openedAt = id, time.Now()
 	return true
 }
 
 func (b *Bridge) opened(id string) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.opening == id {
-		b.opening = ""
+	s := b.sessions
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.opening == id {
+		s.opening = ""
 	}
 }
 

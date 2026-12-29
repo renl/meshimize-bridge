@@ -27,11 +27,40 @@ func status(dir string, out io.Writer) error {
 		return err
 	}
 	state, err := loadState(dir)
-	if err != nil {
+	if err != nil && len(config.Sources) == 0 {
 		return err
 	}
-	fmt.Fprintf(out, "Meshimize Bridge %s on %s\n", version, printable(config.Name, 80))
 	running := isRunning(dir)
+	if config.Login != "" {
+		fmt.Fprintf(out, "Meshimize Bridge %s on %s\n", version, printable(config.Name, 80))
+	} else {
+		fmt.Fprintf(out, "Meshimize Bridge %s\n", version)
+	}
+	for _, id := range slices.Sorted(maps.Keys(config.Sources)) {
+		source := config.Sources[id]
+		fmt.Fprintf(out, "\nMCP Events %s\n", printable(id, 80))
+		if source == nil || source.Agent.Codex == nil {
+			fmt.Fprintln(out, "  Incomplete settings. Run setup events --replace ID")
+			continue
+		}
+		fmt.Fprintf(out, "  %s · %q → %s\n", printable(source.Label, 80), source.Type.Name, source.Agent.destination())
+		if source.Agent.Paused {
+			fmt.Fprintln(out, "  Paused. Live-only events can be missed.")
+		}
+		if !running {
+			fmt.Fprintln(out, "  Bridge isn't running. Run meshimize-bridge restart. Last saved status follows.")
+		}
+		fmt.Fprintf(out, "  %s\n", readEventStatus(dir, id))
+	}
+	if config.Login == "" && len(config.Sources) > 0 {
+		return nil
+	}
+	if len(config.Sources) > 0 {
+		fmt.Fprintln(out, "\nMeshimize direct messages")
+	}
+	if err != nil {
+		return errors.New("couldn't read Meshimize delivery status")
+	}
 	fmt.Fprintf(out, "Listening: %s\n", listening(state, running))
 	if running && state.Version != version {
 		fmt.Fprintln(out, "Bridge still runs another version. To use this one, run meshimize-bridge restart")
@@ -53,16 +82,17 @@ func status(dir string, out io.Writer) error {
 
 func listening(state *State, running bool) string {
 	switch {
+	// An Events source can keep Bridge running after the Meshimize login ends.
+	case state.Problem == errRemoved.Error():
+		return "No. " + sentence(errRemoved) + " To set it up again, run meshimize-bridge setup"
+	case state.Problem == errReplaced.Error():
+		return "No. " + sentence(errReplaced) + " To use this one instead, run meshimize-bridge resume"
 	case running && !state.Listening.IsZero():
 		return "Yes, since " + clock(state.Listening)
 	case running && state.Problem != "":
 		return "No, trying again. " + sentence(errors.New(state.Problem))
 	case running:
 		return "Connecting"
-	case state.Problem == errRemoved.Error():
-		return "No. " + sentence(errRemoved) + " To set it up again, run meshimize-bridge setup"
-	case state.Problem == errReplaced.Error():
-		return "No. " + sentence(errReplaced) + " To use this one instead, run meshimize-bridge resume"
 	}
 	return "No, Bridge isn't running. To start it, run meshimize-bridge resume"
 }

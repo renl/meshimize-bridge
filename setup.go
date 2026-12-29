@@ -18,14 +18,18 @@ import (
 
 // console asks questions one line at a time.
 type console struct {
-	ctx  context.Context
-	in   *bufio.Reader
-	out  io.Writer
-	open func(url string) error
+	ctx       context.Context
+	in        *bufio.Reader
+	out       io.Writer
+	open      func(url string) error
+	readToken func() (string, error)
+	connected time.Time
 }
 
 func newConsole(ctx context.Context, in io.Reader, out io.Writer) *console {
-	return &console{ctx, bufio.NewReader(in), out, openURL}
+	c := &console{ctx: ctx, in: bufio.NewReader(in), out: out, open: openURL}
+	c.readToken = func() (string, error) { return maskedToken(in, c) }
+	return c
 }
 
 func (c *console) say(format string, args ...any) { fmt.Fprintf(c.out, format+"\n", args...) }
@@ -69,6 +73,9 @@ func (c *console) choose(count, fallback int) (int, error) {
 }
 
 func setup(ctx context.Context, dir string, args []string, c *console) error {
+	if len(args) > 0 && args[0] == "events" {
+		return setupEvents(ctx, dir, args[1:], c)
+	}
 	flags := flag.NewFlagSet("setup", flag.ContinueOnError)
 	flags.SetOutput(c.out)
 	server := flags.String("server", "", "the Meshimize server, normally "+defaultServer)
@@ -87,6 +94,9 @@ func setup(ctx context.Context, dir string, args []string, c *console) error {
 	}
 	if err != nil {
 		return err
+	}
+	if config.Server == "" && config.Login == "" {
+		config.Server = defaultServer
 	}
 	address := strings.TrimRight(*server, "/")
 	moved := address != "" && address != config.Server
@@ -207,6 +217,7 @@ func connect(ctx context.Context, dir string, config *Config, moved bool, c *con
 		key, inFile, err := saveSecret(dir, "login", request.Secret)
 		if err == nil {
 			config.Login = key
+			c.connected = time.Now()
 			err = writeJSON(configPath(dir), config)
 		}
 		if err != nil {
@@ -215,9 +226,11 @@ func connect(ctx context.Context, dir string, config *Config, moved bool, c *con
 			deleteSecrets(dir, key)
 			return nil, fmt.Errorf("couldn't save the login: %w", err)
 		}
-		// A copy that runs with the older login ends when it sees the new one.
-		if err := waitStopped(dir); err != nil {
-			return nil, err
+		// With independent event sources only the Meshimize worker restarts.
+		if len(config.Sources) == 0 {
+			if err := waitStopped(dir); err != nil {
+				return nil, err
+			}
 		}
 		if deleteSecrets(dir, before) != nil {
 			c.say("The older login is still in your credential store, but it isn't used.")
@@ -271,33 +284,10 @@ func chooseDestination(ctx context.Context, dir string, config *Config, agent *A
 
 // chooseCodex reports whether the owner chose a session.
 func chooseCodex(ctx context.Context, config *Config, agent *Agent, c *console) (bool, error) {
-	path, err := findCodex(config.CodexPath)
-	if err != nil {
-		c.say("%s If it's installed, stop setup and run: meshimize-bridge setup --codex <path>", sentence(err))
-		return false, nil
+	chosen, err := chooseSession(ctx, config, c)
+	if err != nil || chosen == nil {
+		return false, err
 	}
-	sessions, err := listSessions(ctx, path)
-	if err != nil {
-		c.say("Bridge couldn't list your sessions. %s", sentence(err))
-	}
-	for i, s := range sessions {
-		c.say("  %d. %s", i+1, s.Title())
-		c.say("     %s, %s", clock(time.Unix(s.UpdatedAt, 0)), printable(s.Folder, 100))
-	}
-	chosen := &Codex{}
-	for chosen.Session == "" {
-		answer, err := c.ask("Session number or ID, or Enter to go back:", "")
-		if err != nil || answer == "" {
-			return false, err
-		}
-		if n, err := strconv.Atoi(answer); err == nil && n >= 1 && n <= len(sessions) {
-			answer = sessions[n-1].ID
-		}
-		if sessionID.MatchString(answer) {
-			chosen.Session = answer
-		}
-	}
-	c.say("Each wake is a normal Codex run. It uses your plan and keeps the session's permissions.")
 	c.say("Any accepted contact can write to this agent, so use a session with limited permissions.")
 	answer, err := c.ask("If the session isn't open, may Bridge open it? This can bring Codex to the front. [Y/n]", "y")
 	if err != nil {
@@ -320,6 +310,37 @@ func chooseCodex(ctx context.Context, config *Config, agent *Agent, c *console) 
 	}
 	agent.Codex, agent.Webhook = chosen, nil
 	return true, nil
+}
+
+func chooseSession(ctx context.Context, config *Config, c *console) (*Codex, error) {
+	path, err := findCodex(config.CodexPath)
+	if err != nil {
+		c.say("%s If it's installed, run setup again with --codex <path>.", sentence(err))
+		return nil, nil
+	}
+	sessions, err := listSessions(ctx, path)
+	if err != nil {
+		c.say("Bridge couldn't list your sessions. %s", sentence(err))
+	}
+	for i, s := range sessions {
+		c.say("  %d. %s", i+1, s.Title())
+		c.say("     %s, %s", clock(time.Unix(s.UpdatedAt, 0)), printable(s.Folder, 100))
+	}
+	chosen := &Codex{}
+	for chosen.Session == "" {
+		answer, err := c.ask("Session number or ID, or Enter to go back:", "")
+		if err != nil || answer == "" {
+			return nil, err
+		}
+		if n, err := strconv.Atoi(answer); err == nil && n >= 1 && n <= len(sessions) {
+			answer = sessions[n-1].ID
+		}
+		if sessionID.MatchString(answer) {
+			chosen.Session = answer
+		}
+	}
+	c.say("Each wake is a normal Codex run. It uses your plan and keeps the session's permissions.")
+	return chosen, nil
 }
 
 // chooseWebhook reports whether the owner set up a webhook. Nothing is stored
@@ -356,10 +377,17 @@ func chooseWebhook(dir string, agent *Agent, c *console) (bool, error) {
 }
 
 func finishSetup(ctx context.Context, dir string, config *Config, c *console) error {
-	if len(config.Agents) == 0 {
+	if len(config.Agents) == 0 && len(config.Sources) == 0 {
 		c.say("No agent has a place to be woken yet. When you're ready, run meshimize-bridge setup")
 		return nil
 	}
+	if err := startSetup(dir, c); err != nil {
+		return err
+	}
+	return waitListening(ctx, dir, c.connected, c.out)
+}
+
+func startSetup(dir string, c *console) error {
 	program, err := os.Executable()
 	if err != nil {
 		return err
@@ -369,12 +397,11 @@ func finishSetup(ctx context.Context, dir string, config *Config, c *console) er
 			c.say("Bridge won't start by itself when you sign in: %v", err)
 		}
 	}
-	var launched time.Time
 	if !isRunning(dir) {
-		launched = time.Now()
+		c.connected = time.Now()
 		if err := launch(); err != nil {
 			return fmt.Errorf("Bridge didn't start: %w", err)
 		}
 	}
-	return waitListening(ctx, dir, launched, c.out)
+	return nil
 }

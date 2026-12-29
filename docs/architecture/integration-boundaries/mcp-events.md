@@ -1,6 +1,6 @@
 # Wake a Codex session from an MCP event
 
-**Proposal.** An owner can connect a compatible event source directly to one
+**Preview contract.** An owner can connect a compatible event source directly to one
 Codex desktop session on Windows, without a Meshimize account. For example,
 a build monitor can wake a session when a selected job finishes. The owner
 can ask it to summarize the notification. Changing the build still requires
@@ -8,7 +8,7 @@ the usual permissions. Compatibility needs the end-to-end proof below.
 
 ## Owner experience
 
-1. In `setup`, choose **MCP Events** or the existing **Meshimize** option.
+1. Use `setup events` for **MCP Events** or keep using `setup` for **Meshimize**.
    Name the source and choose anonymous access or a fixed bearer token.
    Confirm the exact MCP endpoint and sign-in mode before discovery.
 2. Show supported event types. Select one, supply its filters and choose a
@@ -49,9 +49,14 @@ An Events failure cannot stop DM delivery. Keep whole-Bridge removal explicit.
   HTTP 401/403, stop that source and explain how to reconfigure it. Do not
   downgrade to anonymous. On cancellation, discard newly entered secrets.
   On removal, delete only the dedicated entry and report cleanup failures.
+  Tell the owner to revoke the token separately at the provider.
+- Replacing a source, even with a new token for the same endpoint, creates
+  a new subscription ID and starts from now. Warn before confirmation that
+  pending events and the old replay position will be lost. A new token can
+  represent a different account. Never reuse the old position.
 
 Exclude OAuth, stdio, legacy HTTP+SSE, polling and incoming MCP webhooks.
-Update the README with both setup paths and their limits when implemented.
+Document both setup paths and their limits in the README.
 
 ## Connection contract
 
@@ -148,6 +153,7 @@ Leave other sessions, credentials and startup entries alone.
 | --- | --- |
 | Standalone wake | In a clean isolated profile without Meshimize credentials, run [Everything 2.5.1](https://github.com/modelcontextprotocol/servers/releases/tag/v2.10.0) on loopback. Subscribe only to [custom-event](https://github.com/modelcontextprotocol/servers/blob/v2.10.0/src/everything/server/events.ts). Opt in only to the synthetic `message` field. Observe correlated active and an idle session. A second client calls [trigger-event](https://github.com/modelcontextprotocol/servers/blob/v2.10.0/src/everything/tools/trigger-event.ts) once with a fresh marker. Exactly one unprompted turn in the selected session contains the marker and matching batch ID. No other session wakes. Expect a null cursor. This check makes no replay claim. |
 | Token isolation | Use a disposable TLS server, synthetic token and isolated credential store. Check exact-target authorization for discovery, listing, stream and reconnect. Reject HTTP, invalid certificates, redirects including same-host path changes, unmasked input and unavailable storage. Check cancellation, removal and 401/403. Assert no token in files, arguments, diagnostics or wake text. Keep native Meshimize and anonymous delivery independent. |
+| Revocation and replacement | Terminate access while listening. Check that delivery stops and cannot resume without approval. Replace the token at the same endpoint. Verify the warning, new ID, fresh position, removal of the old credential and uninterrupted operation of other sources. |
 | Recovery | Separately restart a clock-tick listener within the last 100 ticks and again after more than 100 ticks. Verify replay without duplicates, then a reported gap. Check a missed live-only event, absent cursors, pending heartbeats, queue overflow, hourly cap and an unclear queue outcome across restart. Resume explicitly and verify that later events progress without repeating the uncertain batch. |
 | Control and privacy | Cancel setup, pause while busy, resume and remove. Exercise recoverable error, final result and termination. Skip bad data between valid events, count it once and accept additive fields without exposing them. Verify one header refresh and retry, quota backoff and isolation of oversized, mismatched or unauthorized events. Verify no Meshimize traffic in standalone mode and no new permissions from instruction-like data. In a mixed fixture, remove Meshimize approval while another source runs and vice versa. |
 | Existing DM flow | Use 21 queued synthetic DMs with a newest-first connector lacking `after`. Match the first 20 listed IDs across two pages. Use only the recipient on the first read, then the same recipient and `cursor` set to `next_cursor`. Exclude the newer unlisted ID until its own hint. Check sender IDs, listed order, repeated hints, unresolved IDs and gap reporting. Keep the existing `after` path covered. |
