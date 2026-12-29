@@ -31,12 +31,11 @@ Give each provider separate settings, state and workers. A lost Meshimize
 approval or refreshed agent list cannot stop or erase Events subscriptions.
 An Events failure cannot stop DM delivery. Keep whole-Bridge removal explicit.
 
-**Authentication decision.** For providers accepting fixed bearer tokens,
-propose a masked prompt, OS credential store only, and delivery exclusively
-to the confirmed HTTPS endpoint. Refuse storage if the keyring is unavailable.
-No token in flags, files, logs or prompts sent to Codex. Keep this option
-disabled pending approval. Exclude OAuth, stdio, legacy HTTP+SSE, polling
-and incoming MCP webhooks. Never silently change transport or sign-in mode.
+The proposed first release supports anonymous Events endpoints only.
+Leave bearer tokens and OAuth for a separate decision. Exclude stdio,
+legacy HTTP+SSE, polling and incoming MCP webhooks. Never silently change
+transport or sign-in mode. Update the README with both setup paths and
+their limits when the implementation ships.
 
 ## Connection contract
 
@@ -60,9 +59,13 @@ defined by [SEP-3415](https://github.com/modelcontextprotocol/modelcontextprotoc
   `notifications/events/active` before showing Listening. Match every push
   notification's `_meta["io.modelcontextprotocol/subscriptionId"]` to the
   stream request ID, including its type. Check the final result ID and
-  subscription ID too. Reject mismatches and events before active.
+  subscription ID too. Pause on a mismatched envelope or event before active
+  without advancing progress.
 - Only `notifications/events/event` can wake Codex. Validate the selected
-  name, event ID, timestamp and object data against the advertised contract.
+  name, event ID, timestamp and data. Accept additive fields without forwarding
+  them. If a correctly addressed event has invalid data for the approved
+  schema, skip it, count it in `status` and mark its position handled.
+  Never advance past earlier pending work or trust a malformed envelope.
   Heartbeats, errors, list changes and readiness signals never wake it.
   `notifications/events/error` keeps the stream open. A final result or EOF
   reconnects unless cancelled or terminated. `notifications/events/terminated`
@@ -70,6 +73,11 @@ defined by [SEP-3415](https://github.com/modelcontextprotocol/modelcontextprotoc
   for a final result. Recheck descriptors before resuming. On access denial,
   type removal or incompatible filter or field changes, suspend pending
   delivery and require fresh owner approval.
+- On a stream request rejected with `HeaderMismatch` (`-32020`), refresh
+  `events/list`, check the approval still applies, rebuild the headers and
+  retry once. Pause on a second mismatch. For `ResourceExhausted` (`-32025`),
+  show the limit in `status` and back off with jitter, respecting any longer
+  server retry delay. Neither response advances the cursor.
 
 ## Delivery and recovery
 
@@ -96,12 +104,16 @@ retains session history. Keep payloads out of logs and saved progress.
   draining. For live-only events, drop new arrivals, count them and show the
   loss in `status`. Warn of possible loss on interruption, pause or restart.
 - Scope progress to the approved source, principal, type and arguments.
-  Deduplicate pending and recently handed-off IDs per subscription. Save an
-  opaque cursor only after every preceding event has been accepted by the
-  Codex queue. Apply that rule to active and heartbeat positions too. Record
-  a batch ID and event ID digests before queueing. On a storage failure,
-  pause without submitting. After an unclear outcome, report
-  uncertainty, pause and suppress resubmission even across restart or replay.
+  Deduplicate pending and recently handled IDs per subscription. Save an
+  opaque cursor only through a contiguous sequence of handled events, even
+  for active and heartbeat positions. Queue acceptance counts as handled,
+  as does a counted invalid-data skip.
+- Save the batch ID, event ID digests and any end cursor before queueing.
+  If saving fails, pause without submitting. An unclear result pauses delivery
+  across restarts. Warn that resuming skips the uncertain batch and may lose
+  events. Only explicit owner resume marks it handled without claiming acceptance.
+  Never resend it. Retain its digests at least until durable progress covers
+  that batch. Live-only sources have no replay cursor and resume from now.
 - Start from now. Missing and null cursors mean no replay position. Clear any
   stale cursor and ignore truncation for live-only events. On a replayable
   stream, another active with `truncated: true` reports a gap and supplies a
@@ -119,8 +131,8 @@ Leave other sessions, credentials and startup entries alone.
 | Check | Required observation |
 | --- | --- |
 | Standalone wake | In a clean isolated profile without Meshimize credentials, run [Everything 2.5.1](https://github.com/modelcontextprotocol/servers/releases/tag/v2.10.0) on loopback. Subscribe only to [custom-event](https://github.com/modelcontextprotocol/servers/blob/v2.10.0/src/everything/server/events.ts). Opt in only to the synthetic `message` field. Observe correlated active and an idle session. A second client calls [trigger-event](https://github.com/modelcontextprotocol/servers/blob/v2.10.0/src/everything/tools/trigger-event.ts) once with a fresh marker. Exactly one unprompted turn in the selected session contains the marker and matching batch ID. No other session wakes. Expect a null cursor. This check makes no replay claim. |
-| Recovery | Separately restart a clock-tick listener within the last 100 ticks and again after more than 100 ticks. Verify replay without duplicates, then a reported gap. Check a missed live-only event, absent cursors, pending heartbeats, queue overflow, hourly cap and an unclear queue outcome across restart. |
-| Control and privacy | Cancel setup, pause while busy, resume and remove. Exercise recoverable error, final result and termination. Reject malformed, oversized, mismatched or unauthorized events. Verify no Meshimize traffic in standalone mode and no new permissions from instruction-like data. In a mixed fixture, remove Meshimize approval while another source runs and vice versa. |
+| Recovery | Separately restart a clock-tick listener within the last 100 ticks and again after more than 100 ticks. Verify replay without duplicates, then a reported gap. Check a missed live-only event, absent cursors, pending heartbeats, queue overflow, hourly cap and an unclear queue outcome across restart. Resume explicitly and verify that later events progress without repeating the uncertain batch. |
+| Control and privacy | Cancel setup, pause while busy, resume and remove. Exercise recoverable error, final result and termination. Skip bad data between valid events, count it once and accept additive fields without exposing them. Verify one header refresh and retry, quota backoff and isolation of oversized, mismatched or unauthorized events. Verify no Meshimize traffic in standalone mode and no new permissions from instruction-like data. In a mixed fixture, remove Meshimize approval while another source runs and vice versa. |
 | Existing DM flow | Use 21 queued synthetic DMs with a newest-first connector lacking `after`. Match the first 20 listed IDs across two pages. Use only the recipient on the first read, then the same recipient and `cursor` set to `next_cursor`. Exclude the newer unlisted ID until its own hint. Check sender IDs, listed order, repeated hints, unresolved IDs and gap reporting. Keep the existing `after` path covered. |
 
 Record version pins, sanitized observations and any unverified cases.
