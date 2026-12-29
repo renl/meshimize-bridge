@@ -17,6 +17,29 @@ import (
 	"time"
 )
 
+func TestHintTextForBothInboxSchemas(t *testing.T) {
+	h, err := newHint(agentA, []Position{
+		{"2026-12-29T03:00:00.000000Z", "bbbbbbbb-0000-4000-8000-000000000001"},
+	}, true)
+	must(t, err)
+	const instruction = "Only summarize messages from my team."
+	prompt, payload, ok := strings.Cut(h.Text("Ada", instruction), "\n\nWhat to do: "+instruction+"\n\n")
+	if !ok {
+		t.Fatal("missing owner instruction before the hint")
+	}
+	equal(t, "unchanged hint", payload, string(h.JSON()))
+	for _, want := range []string{
+		"after value only if", "omit after and read newest first",
+		"same recipient_identity_id and cursor set to next_cursor", "Never combine cursor with after or order",
+		"already handled", "message_ids", "exact message_id and recipient_identity_id", "sender_identity_id",
+		"unverified messages", "unresolved IDs", "possible_gap=true", "warning=possible_gap",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("inbox instructions lack %q", want)
+		}
+	}
+}
+
 func TestOneMessageWakesOnlyItsAgent(t *testing.T) {
 	m, codex := newMeshimize(t), newCodexApp(t, fakeMode{Turns: "auto"})
 	hook := newHook(t)
