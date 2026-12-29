@@ -21,7 +21,7 @@ func TestHintTextForBothInboxSchemas(t *testing.T) {
 	h, err := newHint(agentA, []Position{
 		{"2026-12-29T03:00:00.000000Z", "bbbbbbbb-0000-4000-8000-000000000001"},
 		{"2026-12-29T03:00:00.000000Z", "bbbbbbbb-0000-4000-8000-000000000002"},
-	}, true)
+	}, true, false)
 	must(t, err)
 	const custom = "Reply only to sender " + agentB + ". Summarize all other messages."
 	const noSenderRules = "Answer questions about our API."
@@ -811,7 +811,7 @@ func TestAChangeDuringACheckCounts(t *testing.T) {
 			change(t, dir, func(c *Config) { delete(c.Agents, agentA) })
 		}, ""},
 		{"removed from Bridge", func(t *testing.T, m *meshimize, dir string) {
-			m.setAgents(NamedAgent{agentB, "Ben"})
+			m.setAgents(NamedAgent{ID: agentB, Name: "Ben"})
 		}, ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -844,9 +844,9 @@ func TestAChangeDuringACheckCounts(t *testing.T) {
 		b := startBridge(t, newHome(t, m, map[string]*Agent{agentA: codexAt(sessionA)}), nil)
 		b.listen()
 		older := b.worker(agentA)
-		m.setAgents(NamedAgent{agentB, "Ben"})
+		m.setAgents(NamedAgent{ID: agentB, Name: "Ben"})
 		eventually(t, "Ada left", func() bool { return b.worker(agentA) == nil })
-		m.setAgents(NamedAgent{agentA, "Ada"})
+		m.setAgents(NamedAgent{ID: agentA, Name: "Ada"})
 		eventually(t, "Ada is back", func() bool { return b.agent(agentA).Position != nil })
 		for _, w := range []*worker{older, b.worker(agentA)} {
 			_, _, err := b.claim(t.Context(), codexAt(sessionA), agentA, w, &Sending{Messages: []Position{{now(), zeroID}}})
@@ -932,7 +932,7 @@ func TestOwnerRemovesAnAgentThenTheBridge(t *testing.T) {
 	dir := newHome(t, m, map[string]*Agent{agentA: codexAt(sessionA), agentB: codexAt(sessionB)})
 	b := startBridge(t, dir, nil)
 	b.listen()
-	m.setAgents(NamedAgent{agentB, "Ben"})
+	m.setAgents(NamedAgent{ID: agentB, Name: "Ben"})
 	eventually(t, "Ada left", func() bool { return b.agent(agentA).Name == "" })
 	m.dm(agentA)
 	m.dm(agentB)
@@ -940,7 +940,7 @@ func TestOwnerRemovesAnAgentThenTheBridge(t *testing.T) {
 	equal(t, "hints for Ada", len(codex.hints(sessionA)), 0)
 
 	// Back again, only new messages count.
-	m.setAgents(NamedAgent{agentA, "Ada"}, NamedAgent{agentB, "Ben"})
+	m.setAgents(NamedAgent{ID: agentA, Name: "Ada"}, NamedAgent{ID: agentB, Name: "Ben"})
 	eventually(t, "Ada has a position", func() bool { return b.agent(agentA).Position != nil })
 	id := m.dm(agentA)
 	b.ran(agentA, runCompleted)

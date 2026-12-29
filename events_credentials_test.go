@@ -210,10 +210,9 @@ func TestEventsTokenLifecycle(t *testing.T) {
 			if !strings.HasSuffix(file.Name(), ".json") {
 				continue
 			}
-			b, err := os.ReadFile(filepath.Join(dir, file.Name()))
-			must(t, err)
-			all += string(b)
-			if strings.Contains(string(b), "approved field") {
+			text := readSaved(t, filepath.Join(dir, file.Name()))
+			all += text
+			if strings.Contains(text, "approved field") {
 				t.Fatal("event data in local settings or progress")
 			}
 		}

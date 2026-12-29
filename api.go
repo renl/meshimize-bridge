@@ -54,6 +54,9 @@ func (e limitedError) Error() string { return "Meshimize asked Bridge to slow do
 type NamedAgent struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
+	// Assignment changes when an agent is added to a Bridge again. Older servers
+	// don't send it.
+	Assignment string `json:"assignment_id,omitempty"`
 }
 
 type Request struct {
@@ -82,13 +85,17 @@ func (a *API) Start(ctx context.Context, name string) (*Request, error) {
 
 func (a *API) Session(ctx context.Context) (*Session, error) {
 	out := &Session{}
-	return out, a.call(ctx, "GET", "", nil, out)
+	return out, a.call(ctx, "GET", "?include_event_sources=true", nil, out)
 }
 
 func (a *API) Remove(ctx context.Context) error { return a.call(ctx, "DELETE", "", nil, nil) }
 
-func (a *API) Waiting(ctx context.Context, agent string, after Position) (*Waiting, error) {
+// Waiting lists direct messages, and one-way events too with a confirmed assignment.
+func (a *API) Waiting(ctx context.Context, agent string, after Position, events string) (*Waiting, error) {
 	query := url.Values{"accepted_at": {after.AcceptedAt}, "message_id": {after.MessageID}}
+	if events != "" {
+		query.Set("include_event_sources", events)
+	}
 	out := &Waiting{}
 	return out, a.call(ctx, "GET", "/agents/"+url.PathEscape(agent)+"/waiting?"+query.Encode(), nil, out)
 }
@@ -166,11 +173,16 @@ func (a *API) Reopen() {
 }
 
 // Stream passes each event to handle until the stream ends. It gives up when
-// nothing arrives for three heartbeats.
-func (a *API) Stream(ctx context.Context, handle func(Event) error) error {
+// nothing arrives for three heartbeats. The assignments also get notices of
+// one-way events. If one of them ended, the server refuses the whole stream.
+func (a *API) Stream(ctx context.Context, events []string, handle func(Event) error) error {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	res, err := a.send(ctx, "GET", "/stream", nil)
+	path := "/stream"
+	if len(events) > 0 {
+		path += "?" + url.Values{"include_event_sources[]": events}.Encode()
+	}
+	res, err := a.send(ctx, "GET", path, nil)
 	if err != nil {
 		return err
 	}

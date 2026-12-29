@@ -40,7 +40,11 @@ type Agent struct {
 	Webhook     *Webhook `json:"webhook,omitempty"`
 	Instruction string   `json:"instruction,omitempty"`
 	MaxPerHour  int      `json:"max_per_hour,omitempty"`
-	Paused      bool     `json:"paused,omitempty"`
+	// OneWayEvents is the assignment for which the owner confirmed that this
+	// destination can read one-way events. A new assignment or destination needs
+	// a new confirmation. Without one, Bridge asks only for direct messages.
+	OneWayEvents string `json:"one_way_events,omitempty"`
+	Paused       bool   `json:"paused,omitempty"`
 	// Resumed clears an error that stopped this agent before that time.
 	Resumed time.Time `json:"resumed,omitzero"`
 }
@@ -91,6 +95,8 @@ type State struct {
 	Problem   string                 `json:"problem,omitempty"`
 	Version   string                 `json:"version,omitempty"`
 	Agents    map[string]*AgentState `json:"agents"`
+	// Ended lists confirmed assignments that Meshimize no longer accepts.
+	Ended []string `json:"ended_assignments,omitempty"`
 }
 
 type AgentState struct {
@@ -116,6 +122,8 @@ type Sending struct {
 	Messages []Position `json:"messages"`
 	Gap      bool       `json:"gap,omitempty"`
 	Session  string     `json:"session,omitempty"` // Empty for a webhook.
+	// Events is the assignment whose one-way events this hint may name.
+	Events string `json:"events,omitempty"`
 	// Repeated is set before a webhook gets the hint a second time. There is no third.
 	Repeated bool `json:"repeated,omitempty"`
 }

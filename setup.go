@@ -129,7 +129,14 @@ func setup(ctx context.Context, dir string, args []string, c *console) error {
 		if *limit > 0 {
 			agent.MaxPerHour = *limit
 		}
-		if err := chooseDestination(ctx, dir, config, agent, c); err != nil {
+		err := chooseDestination(ctx, dir, config, agent, c)
+		if err == nil {
+			err = chooseEvents(before, agent, named.Assignment, c)
+		}
+		if err != nil {
+			if agent.webhookKey() != before.webhookKey() {
+				deleteSecrets(dir, agent.webhookKey())
+			}
 			return err
 		}
 		if agent.ready() {
@@ -141,7 +148,7 @@ func setup(ctx context.Context, dir string, args []string, c *console) error {
 		// Save after each agent, so that stopping halfway keeps what is done. The
 		// old webhook secret works until then.
 		unused := before.webhookKey()
-		err := writeJSON(configPath(dir), config)
+		err = writeJSON(configPath(dir), config)
 		if err != nil {
 			unused = agent.webhookKey()
 		}
@@ -280,6 +287,34 @@ func chooseDestination(ctx context.Context, dir string, config *Config, agent *A
 			return err
 		}
 	}
+}
+
+// chooseEvents asks whether this destination can read one-way events. An answer
+// counts only for this destination and this assignment. An older server gives no
+// assignment, and then there is nothing to ask.
+func chooseEvents(before, agent *Agent, assignment string, c *console) error {
+	on := assignment != "" && before != nil && before.OneWayEvents == assignment && before.sameDestination(agent)
+	agent.OneWayEvents = ""
+	if assignment == "" || !agent.ready() {
+		return nil
+	}
+	c.say("Bridge can also wake %s for one-way events, such as a finished build. They come from", printable(agent.Name, 80))
+	c.say("Event sources on Meshimize. The agent can't reply to them.")
+	c.say("First ask the agent, in its own app, to call list_dm_inbox with include_event_sources set to true.")
+	c.say("If that doesn't work, choose no.")
+	question, fallback := "Did that work, and should Bridge wake it for one-way events? [y/N]", "n"
+	if on {
+		question, fallback = "Keep waking it for one-way events? [Y/n]", "y"
+	}
+	answer, err := c.ask(question, fallback)
+	if err != nil {
+		return err
+	}
+	c.say("")
+	if strings.HasPrefix(strings.ToLower(answer), "y") {
+		agent.OneWayEvents = assignment
+	}
+	return nil
 }
 
 // chooseCodex reports whether the owner chose a session.
