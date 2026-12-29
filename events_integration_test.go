@@ -239,7 +239,16 @@ func TestEventsNativeResumeLeavesStreamAlone(t *testing.T) {
 }
 
 func TestEventsIdleQueueDoesNotPreventNativeOpen(t *testing.T) {
-	m, c := newMeshimize(t), newCodexApp(t, fakeMode{Turns: "none"})
+	checkNativeOpenAfterEvent(t, "none")
+}
+
+func TestEventsUnreportedRunDoesNotPreventNativeOpen(t *testing.T) {
+	checkNativeOpenAfterEvent(t, "unsupported")
+}
+
+func checkNativeOpenAfterEvent(t *testing.T, turns string) {
+	t.Helper()
+	m, c := newMeshimize(t), newCodexApp(t, fakeMode{Turns: turns})
 	dir := newHome(t, m, map[string]*Agent{agentA: codexAt(sessionA)})
 	srv := httptest.NewServer(eventsFixture(t, "", func(w http.ResponseWriter, r *http.Request, q eventRequest) {
 		sendReady(w, q.ID, nil, false)
@@ -268,10 +277,16 @@ func TestEventsIdleQueueDoesNotPreventNativeOpen(t *testing.T) {
 		return err == nil && st.Hint != nil && st.Hint.Accepted && m.count(func() int { return m.opened }) == 1
 	})
 	mid := m.dm(agentA)
-	eventually(t, "authorized DM can open the idle session", func() bool { return launches.Load() > 0 })
+	eventually(t, "authorized DM can open the shared session", func() bool { return launches.Load() > 0 })
 	calls := readQueue(c.dir)
 	equal(t, "both queued", len(calls), 2)
 	equal(t, "DM queued second", hintIn(t, calls[1].Message).LastID(), mid)
+	if turns == "unsupported" {
+		st, err := loadEventState(dir, id)
+		must(t, err)
+		equal(t, "status unavailable", st.Hint.Run, runNotReported)
+		equal(t, "still tracking the event", st.Hint.Session, sessionA)
+	}
 	c.mode(fakeMode{Turns: "auto"})
 	eventually(t, "both results tracked", func() bool {
 		generic, err := loadEventState(dir, id)

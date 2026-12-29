@@ -307,6 +307,60 @@ func TestEventsPreserveFilterPrecisionAcrossSettings(t *testing.T) {
 	}
 }
 
+func TestEventsRejectOutOfRangeNumbers(t *testing.T) {
+	const schema = `{"type":"object","properties":{"score":{"type":"number","minimum":0}}}`
+	for _, raw := range []string{"1e1000001", "1E-1000001", strings.Repeat("9", 1025)} {
+		bad := strings.Replace(schema, `"minimum":0`, `"minimum":`+raw, 1)
+		if _, _, err := eventSchema(json.RawMessage(bad)); err == nil {
+			t.Fatal("out-of-range schema accepted")
+		}
+		src := disposableSource("http://127.0.0.1/mcp")
+		src.Type.InputSchema = json.RawMessage(`{"type":"object","properties":{"scores":{"type":"array","items":{"type":"number","minimum":0}}}}`)
+		src.Arguments = map[string]any{"scores": []any{json.Number(raw)}}
+		dir, id := eventsHome(t, src)
+		cfg, err := loadConfig(dir)
+		must(t, err)
+		if validateEventArgs(src.Type, cfg.Sources[id].Arguments) == nil {
+			t.Fatal("out-of-range filter accepted after reload")
+		}
+	}
+
+	// The token check examines the whole envelope. An invalid data field
+	// still counts as a single skip, even with authentication and replay.
+	token := rand.Text()
+	srv := httptest.NewTLSServer(eventsFixture(t, token, func(w http.ResponseWriter, r *http.Request, q eventRequest) {
+		sendReady(w, q.ID, "start", false)
+		bad := issue("bad", nil, "1")
+		bad["data"] = map[string]any{"score": json.Number("1e1000001")}
+		sendFrame(w, q.ID, "event", bad)
+		sendFrame(w, q.ID, "event", bad)
+		next := issue("next", nil, "2")
+		next["data"] = map[string]any{"score": json.Number("9007199254740993")}
+		sendFrame(w, q.ID, "event", next)
+	}))
+	defer srv.Close()
+	original := eventTransport
+	eventTransport = srv.Client().Transport.(*http.Transport)
+	defer func() { eventTransport = original }()
+	src := disposableSource(srv.URL + "/mcp")
+	src.Type.PayloadSchema = json.RawMessage(schema)
+	src.Fields = []string{"score"}
+	dir, id := eventsHome(t, src)
+	l := eventListener{ctx: t.Context(), source: src, id: id, state: &eventState{}, tracker: &Bridge{dir: dir}}
+	err := streamEvents(t.Context(), src.Endpoint, token, src.Type, src.Arguments, nil, l.receive)
+	if !errors.Is(err, eventDisconnect) {
+		t.Fatalf("expected normal stream end, got %v", err)
+	}
+	st, err := loadEventState(dir, id)
+	must(t, err)
+	if st.Invalid != 1 || st.Pending != 1 || st.Cursor == nil || *st.Cursor != "1" {
+		t.Fatal("invalid event not skipped once or progress passed the pending event")
+	}
+	if l.pending[0].item.Fields["score"] != json.Number("9007199254740993") {
+		t.Fatal("lost precision after the invalid event")
+	}
+}
+
 func TestEventsExactIntegerInWake(t *testing.T) {
 	const number = "9007199254740993"
 	srv := httptest.NewServer(eventsFixture(t, "", func(w http.ResponseWriter, r *http.Request, q eventRequest) {

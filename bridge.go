@@ -71,8 +71,8 @@ type codexSessions struct {
 	openedAt time.Time
 }
 
-// Keep the reservation through the run unless an idle thread needs
-// another source's wake. In either case, release the same slot only once.
+// A shared session can yield while idle or after repeated report failures.
+// Release the same slot only once, even if tracking continues.
 func (s *codexSessions) reserve(ctx context.Context, session string) (func(), error) {
 	s.mu.Lock()
 	if s.busy == nil {
@@ -762,7 +762,7 @@ func (b *Bridge) trackRun(ctx context.Context, id string, hint HintState, curren
 			idleSince = time.Now()
 		}
 		idle := time.Since(idleSince) >= b.timing.openAfter
-		if idle && !started && !run.Busy && err == nil {
+		if !run.Busy && (failures >= maxFailures || (idle && !started && err == nil)) {
 			// Codex serializes its own queue. Keep following this hint by
 			// ID, but let another source submit and check its own settings.
 			yield()

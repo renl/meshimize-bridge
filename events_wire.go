@@ -205,7 +205,7 @@ func streamEvents(ctx context.Context, endpoint, token string, t eventType, args
 			}
 			frame.ID, frame.Time = msg.EventID, at.UTC()
 			var data map[string]any
-			if !decodeEventJSON(msg.Data, &data) || data == nil {
+			if !decodeEventJSON(msg.Data, &data) || data == nil || !boundedEventNumbers(data) {
 				frame.Kind = "invalid"
 			} else {
 				// A reference or a composite schema may also require fields

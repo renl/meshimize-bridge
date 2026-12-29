@@ -28,11 +28,40 @@ func (localSchemaOnly) Load(string) (any, error) {
 	return nil, errors.New("external schemas are disabled")
 }
 
+// Bound the schema validator's exact rational arithmetic before it expands
+// exponents. Keep the original decimal text, including values beyond 2^53.
+func boundedEventNumbers(value any) bool {
+	const limit = 1024
+	switch v := value.(type) {
+	case json.Number:
+		if len(v) > limit {
+			return false
+		}
+		if i := strings.IndexAny(string(v), "eE"); i >= 0 {
+			exp, err := strconv.ParseInt(string(v[i+1:]), 10, 32)
+			return err == nil && exp >= -limit && exp <= limit
+		}
+	case map[string]any:
+		for _, child := range v {
+			if !boundedEventNumbers(child) {
+				return false
+			}
+		}
+	case []any:
+		for _, child := range v {
+			if !boundedEventNumbers(child) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func eventSchema(raw json.RawMessage) (*jsonschema.Schema, map[string]any, error) {
 	const location = "https://schema.invalid/event"
 	bad := stopEvents("unsupported event schema")
 	var doc map[string]any
-	if !decodeEventJSON(raw, &doc) || doc == nil || (doc["type"] != nil && doc["type"] != "object") {
+	if !decodeEventJSON(raw, &doc) || doc == nil || !boundedEventNumbers(doc) || (doc["type"] != nil && doc["type"] != "object") {
 		return nil, nil, bad
 	}
 	c := jsonschema.NewCompiler()
@@ -78,7 +107,7 @@ func eventHeaders(t eventType, args map[string]any) (http.Header, error) {
 	if err != nil {
 		return nil, err
 	}
-	if schema.Validate(args) != nil {
+	if !boundedEventNumbers(args) || schema.Validate(args) != nil {
 		return nil, stopEvents("check the arguments against the event input schema")
 	}
 	return annotatedHeaders(doc, args)
