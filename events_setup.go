@@ -28,8 +28,10 @@ const eventService = keyringService + "-events"
 
 var (
 	eventStoreSupported = runtime.GOOS == "windows"
+	eventKeyringGet     = keyring.Get
 	errEventStore       = errors.New("MCP Events tokens require the Windows credential store. No file fallback is available")
-	errEventToken       = errors.New("the MCP Events token is unavailable. Run setup events --replace ID")
+	errEventStoreBusy   = errors.New("Waiting for the Windows credential store.")
+	errEventToken       = errors.New("the MCP Events token is missing or invalid")
 	errCancelledSetup   = errors.New("setup cancelled. Existing settings are unchanged")
 )
 
@@ -64,7 +66,10 @@ func eventToken(source *EventSource) (string, error) {
 	if validateEndpoint(source.Endpoint, true) != nil {
 		return "", errEventToken
 	}
-	token, err := keyring.Get(eventService, eventAccount(source))
+	token, err := eventKeyringGet(eventService, eventAccount(source))
+	if err != nil && !errors.Is(err, keyring.ErrNotFound) {
+		return "", errEventStoreBusy
+	}
 	if err != nil || !eventBearer.MatchString(token) {
 		return "", errEventToken
 	}
@@ -287,6 +292,15 @@ func confirmEndpoint(c *console, source *EventSource) (string, error) {
 	return token, nil
 }
 
+// Keep numeric filters exact across configuration reloads as well as setup.
+func (s *EventSource) UnmarshalJSON(raw []byte) error {
+	type saved EventSource
+	if !decodeEventJSON(raw, (*saved)(s)) {
+		return errors.New("couldn't read the saved event source")
+	}
+	return nil
+}
+
 func chooseEventData(c *console, s *EventSource, token string) error {
 	var schema struct {
 		Properties map[string]json.RawMessage
@@ -299,7 +313,7 @@ func chooseEventData(c *console, s *EventSource, token string) error {
 	if err != nil {
 		return err
 	}
-	if json.Unmarshal([]byte(raw), &s.Arguments) != nil || s.Arguments == nil {
+	if !decodeEventJSON([]byte(raw), &s.Arguments) || s.Arguments == nil {
 		return errors.New("the filters must be a JSON object")
 	}
 	args, _ := json.Marshal(s.Arguments)

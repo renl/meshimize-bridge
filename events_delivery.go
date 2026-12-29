@@ -196,7 +196,7 @@ func (l *eventListener) deliver() {
 			l.mu.Lock()
 			st := l.state
 			follow := st.Hint != nil && st.Hint.Session != ""
-			more := l.ready && (follow || len(l.pending) != 0)
+			more := l.ready && !st.Paused && !st.Blocked && (follow || len(l.pending) != 0)
 			wait := hourlyWait(st.Runs, l.source.Agent.limit())
 			if more && !follow && wait > 0 && st.Problem != limitProblem {
 				st.Problem = limitProblem
@@ -214,7 +214,7 @@ func (l *eventListener) deliver() {
 			if err != nil {
 				return
 			}
-			retry := l.sendOrFollow()
+			retry := l.sendOrFollow(release)
 			release()
 			if retry {
 				sleep(l.ctx, normalTiming.retryMax)
@@ -223,20 +223,20 @@ func (l *eventListener) deliver() {
 	}
 }
 
-// sendOrFollow holds this thread's reservation. Queueing and tracking run
-// outside the progress lock so the stream can keep receiving while busy.
-func (l *eventListener) sendOrFollow() (retry bool) {
+// Queue outside the progress lock so the stream can keep receiving while
+// busy. Only tracking may yield the thread's reservation early.
+func (l *eventListener) sendOrFollow(release func()) (retry bool) {
 	codex, err := findCodex(l.tracker.config.CodexPath)
 	l.mu.Lock()
 	st := l.state
-	if !l.ready || l.ctx.Err() != nil {
+	if !l.ready || st.Paused || st.Blocked || l.ctx.Err() != nil {
 		l.mu.Unlock()
 		return false
 	}
 	if st.Hint != nil && st.Hint.Session != "" {
 		hint := *st.Hint
 		l.mu.Unlock()
-		l.follow(hint)
+		l.follow(hint, release)
 		return false
 	}
 	if err != nil {
@@ -247,7 +247,7 @@ func (l *eventListener) sendOrFollow() (retry bool) {
 	}
 	batch, text := l.prepare(codex)
 	if len(batch.Digests) == 0 {
-		st.Blocked, st.Problem = true, "One event exceeds the command length limit. Choose fewer fields or a shorter instruction."
+		st.Paused, st.Problem = true, "One event exceeds the command length limit. Choose fewer fields or a shorter instruction."
 		l.save()
 		l.cancel()
 		l.mu.Unlock()
@@ -281,7 +281,9 @@ func (l *eventListener) sendOrFollow() (retry bool) {
 	}
 	st.Sending = nil
 	if err != nil {
-		st.Problem = "Codex didn't accept a wake. Retrying."
+		if !st.Paused && !st.Blocked {
+			st.Problem = "Codex didn't accept a wake. Retrying."
+		}
 		l.save()
 		l.mu.Unlock()
 		return true
@@ -297,23 +299,23 @@ func (l *eventListener) sendOrFollow() (retry bool) {
 	st.Pending, st.Runs = len(l.pending), append(recent(st.Runs), now)
 	hint := HintState{At: now, Messages: n, LastID: batch.ID, Accepted: true, Run: runWaiting, Session: session}
 	st.Hint = &hint
-	if !st.Blocked && l.ready {
+	if !st.Paused && !st.Blocked && l.ready {
 		st.Problem = ""
 	}
 	saved = l.save()
 	l.mu.Unlock()
 	if saved {
-		l.follow(hint)
+		l.follow(hint, release)
 	}
 	return false
 }
 
-func (l *eventListener) follow(hint HintState) {
+func (l *eventListener) follow(hint HintState, release func()) {
 	l.tracker.trackRun(l.ctx, "events-"+l.id, hint, func() bool {
 		return hint.Session == l.source.Agent.Codex.Session
 	}, func() bool {
 		return l.ctx.Err() == nil && !l.source.Agent.Codex.KeepClosed && l.current()
-	}, func(update HintState) {
+	}, release, func(update HintState) {
 		l.mu.Lock()
 		defer l.mu.Unlock()
 		l.state.Hint = &update

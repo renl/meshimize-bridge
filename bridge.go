@@ -71,7 +71,8 @@ type codexSessions struct {
 	openedAt time.Time
 }
 
-// Reserve through the observed run, not just through the queue command.
+// Keep the reservation through the run unless an idle thread needs
+// another source's wake. In either case, release the same slot only once.
 func (s *codexSessions) reserve(ctx context.Context, session string) (func(), error) {
 	s.mu.Lock()
 	if s.busy == nil {
@@ -85,7 +86,7 @@ func (s *codexSessions) reserve(ctx context.Context, session string) (func(), er
 	s.mu.Unlock()
 	select {
 	case ch <- struct{}{}:
-		return func() { <-ch }, nil
+		return sync.OnceFunc(func() { <-ch }), nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -98,13 +99,15 @@ type worker struct {
 	clear bool
 }
 
+var providerOpen = openURL
+
 func newBridge(dir string, config *Config, state *State, secret string) *Bridge {
 	return &Bridge{
 		dir:      dir,
 		login:    config.Login,
 		api:      newAPI(config.Server, secret),
 		webhook:  webhookClient(systemLookup),
-		open:     openURL,
+		open:     providerOpen,
 		timing:   normalTiming,
 		config:   config,
 		state:    state,
@@ -414,7 +417,7 @@ func (b *Bridge) step(ctx context.Context, id string, w *worker) (again bool, er
 			return false, err
 		}
 		defer release()
-		b.follow(ctx, id, w, *now.Hint)
+		b.follow(ctx, id, w, *now.Hint, release)
 		return true, nil
 	}
 	// Bridge stopped while it sent this hint. A webhook recognizes a repeat by its
@@ -470,8 +473,9 @@ func (b *Bridge) step(ctx context.Context, id string, w *worker) (again bool, er
 		next = next.repeat()
 	}
 
+	var release func()
 	if next.Session != "" {
-		release, err := b.sessions.reserve(ctx, next.Session)
+		release, err = b.sessions.reserve(ctx, next.Session)
 		if err != nil {
 			return false, err
 		}
@@ -505,7 +509,7 @@ func (b *Bridge) step(ctx context.Context, id string, w *worker) (again bool, er
 		hint := st.Hint
 		b.mu.Unlock()
 		if hint != nil && hint.Session == next.Session {
-			b.follow(ctx, id, w, *hint)
+			b.follow(ctx, id, w, *hint, release)
 		}
 	}
 	return more || next.Session != "", nil
@@ -666,11 +670,22 @@ func (h *HintState) notStarted() string {
 // follow waits until the hint's Codex run ends, so runs don't pile up. It opens
 // the session once if the hint doesn't start. If Codex can't say how the run
 // goes, the wait still ends only after an hour.
-func (b *Bridge) follow(ctx context.Context, id string, w *worker, hint HintState) {
+func (b *Bridge) follow(ctx context.Context, id string, w *worker, hint HintState, release func()) {
 	b.trackRun(ctx, id, hint, func() bool {
 		return b.wakes(id, hint.Session)
 	}, func() bool {
 		return b.mayOpen(ctx, id, w, hint.Session)
+	}, func() {
+		// Preserve DM-only scheduling. An Events source sharing this
+		// session may have its own permission to open it.
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		for _, source := range b.config.Sources {
+			if source != nil && !source.Agent.Paused && source.Agent.sameDestination(codexAt(hint.Session)) {
+				release()
+				return
+			}
+		}
 	}, func(h HintState) {
 		b.updateAgent(id, w, func(st *AgentState) {
 			if st.Hint != nil && st.Hint.LastID == hint.LastID {
@@ -680,7 +695,7 @@ func (b *Bridge) follow(ctx context.Context, id string, w *worker, hint HintStat
 	})
 }
 
-func (b *Bridge) trackRun(ctx context.Context, id string, hint HintState, current, mayOpen func() bool, publish func(HintState)) {
+func (b *Bridge) trackRun(ctx context.Context, id string, hint HintState, current, mayOpen func() bool, yield func(), publish func(HintState)) {
 	set := func(change func(*HintState)) {
 		change(&hint)
 		publish(hint)
@@ -697,6 +712,7 @@ func (b *Bridge) trackRun(ctx context.Context, id string, hint HintState, curren
 		}
 	}()
 	idleSince, failures := time.Now(), 0
+	started := hint.Run == runRunning
 	for {
 		if !current() {
 			finish(runUnknown)
@@ -712,6 +728,7 @@ func (b *Bridge) trackRun(ctx context.Context, id string, hint HintState, curren
 			failures = 0
 		}
 		if run.Started {
+			started = true
 			b.opened(id)
 		}
 		if run.Started && !hint.Accepted {
@@ -744,7 +761,13 @@ func (b *Bridge) trackRun(ctx context.Context, id string, hint HintState, curren
 		if run.Busy {
 			idleSince = time.Now()
 		}
-		late := time.Since(idleSince) >= b.timing.openAfter || time.Since(hint.At) >= b.timing.openBusy
+		idle := time.Since(idleSince) >= b.timing.openAfter
+		if idle && !started && !run.Busy && err == nil {
+			// Codex serializes its own queue. Keep following this hint by
+			// ID, but let another source submit and check its own settings.
+			yield()
+		}
+		late := idle || time.Since(hint.At) >= b.timing.openBusy
 		if late && !run.Started && !hint.Opened && mayOpen() && b.openTurn(id) {
 			set(func(h *HintState) { h.Opened = true })
 			if err := b.open("codex://threads/" + hint.Session); err != nil {

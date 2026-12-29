@@ -32,7 +32,7 @@ func eventSchema(raw json.RawMessage) (*jsonschema.Schema, map[string]any, error
 	const location = "https://schema.invalid/event"
 	bad := stopEvents("unsupported event schema")
 	var doc map[string]any
-	if json.Unmarshal(raw, &doc) != nil || doc == nil || (doc["type"] != nil && doc["type"] != "object") {
+	if !decodeEventJSON(raw, &doc) || doc == nil || (doc["type"] != nil && doc["type"] != "object") {
 		return nil, nil, bad
 	}
 	c := jsonschema.NewCompiler()

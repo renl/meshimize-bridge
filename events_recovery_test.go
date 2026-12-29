@@ -103,6 +103,76 @@ func TestEventsProgressBehindPendingItems(t *testing.T) {
 	equal(t, "too long", len(b3.Digests), 0)
 }
 
+func TestEventsPauseRetainsCursorUntilExplicitResume(t *testing.T) {
+	for _, fault := range []string{"404", "oversize", "mismatch", "twice"} {
+		t.Run(fault, func(t *testing.T) {
+			var streams atomic.Int32
+			srv := httptest.NewServer(eventsFixture(t, "", func(w http.ResponseWriter, r *http.Request, q eventRequest) {
+				n := streams.Add(1)
+				if n > 1 && (q.Params.Cursor == nil || *q.Params.Cursor != "before") {
+					t.Error("lost checkpoint")
+				}
+				if n == 1 {
+					sendReady(w, q.ID, "before", false)
+					return
+				}
+				if n == 2 || fault == "twice" && n == 3 {
+					switch fault {
+					case "404":
+						w.WriteHeader(http.StatusNotFound)
+					case "oversize":
+						sendReady(w, q.ID, "before", false)
+						sendFrame(w, q.ID, "event", issue("huge", strings.Repeat("x", 270<<10), "after"))
+					case "mismatch":
+						sendReady(w, "different", "after", false)
+					case "twice":
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(400)
+						io.WriteString(w, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32020}}")
+					}
+					return
+				}
+				sendReady(w, q.ID, "before", false)
+				sendFrame(w, q.ID, "heartbeat", map[string]any{"cursor": "after"})
+				<-r.Context().Done()
+			}))
+			defer srv.Close()
+			dir, id := eventsHome(t, disposableSource(srv.URL+"/mcp"))
+			// A prior resume is not approval to retry a later fault.
+			change(t, dir, func(cfg *Config) { cfg.Sources[id].Agent.Resumed = time.Now().Add(-time.Minute) })
+			stop := startProviders(t, dir)
+			defer stop()
+			paused := func() bool {
+				st, err := loadEventState(dir, id)
+				return err == nil && st.Paused && !st.Blocked && st.Cursor != nil && *st.Cursor == "before"
+			}
+			eventually(t, "recoverable pause", paused)
+			if !strings.Contains(readEventStatus(dir, id), "resume --source") {
+				t.Fatal("missing resume guidance")
+			}
+			stop()
+			stop = startProviders(t, dir)
+			defer stop()
+			eventually(t, "same worker restarted", func() bool { return isRunning(dir) })
+			time.Sleep(5 * fast.reload)
+			want := int32(2)
+			if fault == "twice" {
+				want++
+			}
+			equal(t, "no automatic restart", streams.Load(), want)
+			if !paused() {
+				t.Fatal("lost pause across restart")
+			}
+			must(t, controlSource(dir, "resume", id, false, io.Discard))
+			eventually(t, "resume from prior cursor", func() bool {
+				st, err := loadEventState(dir, id)
+				return err == nil && !st.Blocked && !st.Paused && st.Cursor != nil && *st.Cursor == "after"
+			})
+			equal(t, "one manual retry", streams.Load(), want+1)
+		})
+	}
+}
+
 func TestEventsHeaderRefreshAndQuota(t *testing.T) {
 	var streams, lists atomic.Int32
 	var limitAt atomic.Int64
@@ -155,7 +225,7 @@ func TestEventsNoWakeIfIntentCannotBeSaved(t *testing.T) {
 	l := eventListener{ctx: ctx, cancel: cancel, source: cfg.Sources[id], id: id, state: &eventState{}, tracker: &Bridge{dir: dir, config: cfg}, ready: true, pending: []queuedEvent{{digest: "a"}}}
 	// A directory at the exact synthetic progress path prevents the atomic save.
 	must(t, os.Mkdir(eventStatePath(dir, id), 0700))
-	l.sendOrFollow()
+	l.sendOrFollow(func() {})
 	if !l.saveFailed || ctx.Err() == nil || len(readQueue(c.dir)) != 0 {
 		t.Fatal("continued after a failed save")
 	}

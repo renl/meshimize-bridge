@@ -238,6 +238,54 @@ func TestEventsNativeResumeLeavesStreamAlone(t *testing.T) {
 	equal(t, "Events connections", opened.Load(), int32(1))
 }
 
+func TestEventsIdleQueueDoesNotPreventNativeOpen(t *testing.T) {
+	m, c := newMeshimize(t), newCodexApp(t, fakeMode{Turns: "none"})
+	dir := newHome(t, m, map[string]*Agent{agentA: codexAt(sessionA)})
+	srv := httptest.NewServer(eventsFixture(t, "", func(w http.ResponseWriter, r *http.Request, q eventRequest) {
+		sendReady(w, q.ID, nil, false)
+		sendFrame(w, q.ID, "event", issue("first", "closed session", nil))
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	id := rand.Text()
+	source := disposableSource(srv.URL + "/mcp")
+	source.Agent.Codex.Session = sessionA // Only the native DM owner allows opening it.
+	change(t, dir, func(cfg *Config) { cfg.Sources[id] = source })
+	saved := providerOpen
+	var launches atomic.Int32
+	providerOpen = func(url string) error {
+		if url != "codex://threads/"+sessionA || len(readQueue(c.dir)) != 2 {
+			t.Error("opened before the authorized native wake or wrong session")
+		}
+		launches.Add(1)
+		return nil
+	}
+	defer func() { providerOpen = saved }()
+	stop := startProviders(t, dir)
+	defer stop()
+	eventually(t, "event queued first and native stream active", func() bool {
+		st, err := loadEventState(dir, id)
+		return err == nil && st.Hint != nil && st.Hint.Accepted && m.count(func() int { return m.opened }) == 1
+	})
+	mid := m.dm(agentA)
+	eventually(t, "authorized DM can open the idle session", func() bool { return launches.Load() > 0 })
+	calls := readQueue(c.dir)
+	equal(t, "both queued", len(calls), 2)
+	equal(t, "DM queued second", hintIn(t, calls[1].Message).LastID(), mid)
+	c.mode(fakeMode{Turns: "auto"})
+	eventually(t, "both results tracked", func() bool {
+		generic, err := loadEventState(dir, id)
+		native, err2 := loadState(dir)
+		if err != nil || err2 != nil || native.Agents[agentA] == nil {
+			return false
+		}
+		h := native.Agents[agentA].Hint
+		return generic.Hint != nil && !generic.Hint.Opened && generic.Hint.Run == runCompleted && h != nil && h.Opened && h.Run == runCompleted
+	})
+	equal(t, "native open only", launches.Load(), int32(1))
+	equal(t, "no repeats", len(readQueue(c.dir)), 2)
+}
+
 func TestEventsBusySessionRespectsPause(t *testing.T) {
 	m, c := newMeshimize(t), newCodexApp(t, fakeMode{Turns: "none"})
 	dir := newHome(t, m, map[string]*Agent{agentA: codexAt(sessionA)})

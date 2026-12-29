@@ -36,14 +36,18 @@ type eventFrame struct {
 }
 
 type eventError struct {
-	Reason        string
-	Stop, Refresh bool
-	RetryAfter    time.Duration
+	Reason                   string
+	Stop, Refresh, Reapprove bool
+	RetryAfter               time.Duration
 }
 
 func (e *eventError) Error() string { return e.Reason }
 
 func stopEvents(reason string) *eventError { return &eventError{Reason: reason, Stop: true} }
+
+func reapproveEvents(reason string) *eventError {
+	return &eventError{Reason: reason, Stop: true, Reapprove: true}
+}
 
 var (
 	badEventEnvelope = stopEvents("invalid or mismatched MCP Events message")
@@ -178,7 +182,7 @@ func streamEvents(ctx context.Context, endpoint, token string, t eventType, args
 		}
 		frame := eventFrame{Kind: kind, Cursor: msg.Cursor}
 		if kind == "terminated" {
-			return stopEvents("subscription terminated; check access and configure the source again")
+			return reapproveEvents("subscription terminated; check access and configure the source again")
 		}
 		if kind != "active" && silence == 0 {
 			return badEventEnvelope
@@ -201,7 +205,7 @@ func streamEvents(ctx context.Context, endpoint, token string, t eventType, args
 			}
 			frame.ID, frame.Time = msg.EventID, at.UTC()
 			var data map[string]any
-			if json.Unmarshal(msg.Data, &data) != nil || data == nil {
+			if !decodeEventJSON(msg.Data, &data) || data == nil {
 				frame.Kind = "invalid"
 			} else {
 				// A reference or a composite schema may also require fields
@@ -278,7 +282,7 @@ func eventCall(ctx context.Context, endpoint, token, method string, params map[s
 	switch resp.StatusCode {
 	case http.StatusOK, http.StatusBadRequest: // HeaderMismatch is a JSON-RPC error over HTTP 400.
 	case http.StatusUnauthorized, http.StatusForbidden:
-		return nil, stopEvents("MCP access denied; reconfigure this source")
+		return nil, reapproveEvents("MCP access denied; reconfigure this source")
 	case http.StatusTooManyRequests:
 		return nil, &eventError{Reason: "MCP server limit reached", RetryAfter: after}
 	default:
@@ -320,7 +324,7 @@ func eventCall(ctx context.Context, endpoint, token, method string, params map[s
 				}
 				return nil, &eventError{Reason: "MCP server limit reached", RetryAfter: after}
 			case -32024:
-				return nil, stopEvents("MCP access denied; reconfigure this source")
+				return nil, reapproveEvents("MCP access denied; reconfigure this source")
 			case -32603:
 				return nil, eventDisconnect
 			default:
@@ -385,6 +389,13 @@ func eventCall(ctx context.Context, endpoint, token, method string, params map[s
 	}
 }
 
+// Preserve exact numbers through schema validation, token checks and delivery.
+func decodeEventJSON(data []byte, dst any) bool {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	return dec.Decode(dst) == nil && dec.Decode(new(any)) == io.EOF
+}
+
 // Check decoded JSON too, so a credential reflected with JSON escapes cannot
 // become a saved descriptor, cursor or wake field.
 func echoesEventToken(data []byte, token string) bool {
@@ -392,7 +403,7 @@ func echoesEventToken(data []byte, token string) bool {
 		return false
 	}
 	var decoded any
-	if json.Unmarshal(data, &decoded) != nil {
+	if !decodeEventJSON(data, &decoded) {
 		return true
 	}
 	canonical, err := json.Marshal(decoded)

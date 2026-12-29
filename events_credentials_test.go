@@ -51,6 +51,81 @@ func TestEventsStaleSetupDoesNotOverwriteOwnerChoice(t *testing.T) {
 	}
 }
 
+func TestEventsCredentialStoreLockedAtSignIn(t *testing.T) {
+	syntheticStore(t)
+	token := rand.Text()
+	var requests, reads atomic.Int32
+	handler := eventsFixture(t, token, func(w http.ResponseWriter, r *http.Request, q eventRequest) {
+		if q.Params.Cursor == nil || *q.Params.Cursor != "saved" {
+			t.Error("lost cursor while waiting for credentials")
+		}
+		sendReady(w, q.ID, "saved", false)
+		<-r.Context().Done()
+	})
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests.Add(1); handler(w, r) }))
+	defer srv.Close()
+	old, get := eventTransport, eventKeyringGet
+	eventTransport = srv.Client().Transport.(*http.Transport)
+	defer func() { eventTransport = old; eventKeyringGet = get }()
+	source := disposableSource(srv.URL + "/mcp")
+	source.Key = rand.Text()
+	dir, id := eventsHome(t, source)
+	pos := "saved"
+	must(t, writeJSON(eventStatePath(dir, id), eventState{Cursor: &pos}))
+	must(t, keyring.Set(eventService, eventAccount(source), token))
+	defer deleteEventToken(source)
+	var unlocked atomic.Bool
+	eventKeyringGet = func(service, account string) (string, error) {
+		reads.Add(1)
+		if !unlocked.Load() {
+			return "", errors.New("store locked")
+		}
+		return keyring.Get(service, account)
+	}
+	stop := startProviders(t, dir)
+	defer stop()
+	eventually(t, "temporary store problem shown without exposing it", func() bool {
+		st, err := loadEventState(dir, id)
+		return err == nil && !st.Blocked && !st.Paused && strings.Contains(st.Problem, "Waiting") && !strings.Contains(st.Problem, "store locked")
+	})
+	equal(t, "no anonymous requests", requests.Load(), int32(0))
+	unlocked.Store(true)
+	eventually(t, "automatic retry after unlock", func() bool {
+		st, err := loadEventState(dir, id)
+		return err == nil && !st.Listening.IsZero() && st.Problem == ""
+	})
+	if reads.Load() < 2 {
+		t.Fatal("missing credential retry")
+	}
+	if exists(secretsPath(dir)) {
+		t.Fatal("fell back to file")
+	}
+}
+
+func TestEventsMissingOrInvalidTokenRequiresApproval(t *testing.T) {
+	syntheticStore(t)
+	for _, mode := range []string{"missing", "malformed"} {
+		t.Run(mode, func(t *testing.T) {
+			source := disposableSource("https://127.0.0.1:1/mcp")
+			source.Key = rand.Text()
+			if mode == "malformed" {
+				must(t, keyring.Set(eventService, eventAccount(source), "invalid token"))
+				defer deleteEventToken(source)
+			}
+			dir, id := eventsHome(t, source)
+			stop := startProviders(t, dir)
+			defer stop()
+			eventually(t, "new token needed", func() bool {
+				st, err := loadEventState(dir, id)
+				return err == nil && st.Blocked && strings.Contains(readEventStatus(dir, id), "setup events --replace")
+			})
+			if controlSource(dir, "resume", id, false, io.Discard) == nil {
+				t.Fatal("missing credential treated as a temporary outage")
+			}
+		})
+	}
+}
+
 func TestEventsTokenLifecycle(t *testing.T) {
 	syntheticStore(t)
 	c := newCodexApp(t, fakeMode{Turns: "auto"})

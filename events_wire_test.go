@@ -284,6 +284,62 @@ func TestEventsSchemaBoundaries(t *testing.T) {
 	}
 }
 
+func TestEventsPreserveFilterPrecisionAcrossSettings(t *testing.T) {
+	const large = "9007199254740993"
+	src := &EventSource{Type: issueType()}
+	src.Type.InputSchema = json.RawMessage("{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\",\"const\":" + large + "},\"threshold\":{\"type\":\"number\"}},\"required\":[\"id\",\"threshold\"]}")
+	input := "{\"id\":" + large + ",\"threshold\":0.1234567890123456789}"
+	con := newConsole(t.Context(), strings.NewReader(input+"\n\n"), io.Discard)
+	must(t, chooseEventData(con, src, ""))
+	dir, id := eventsHome(t, src)
+	cfg, err := loadConfig(dir)
+	must(t, err)
+	args := cfg.Sources[id].Arguments
+	b, err := json.Marshal(args)
+	must(t, err)
+	equal(t, "exact numeric filters", string(b), input)
+	args["id"] = json.Number("9007199254740992")
+	if validateEventArgs(src.Type, args) == nil {
+		t.Fatal("rounded neighbor passed exact const")
+	}
+	if !echoesEventToken([]byte(input), large) {
+		t.Fatal("changed reflected numeric token")
+	}
+}
+
+func TestEventsExactIntegerInWake(t *testing.T) {
+	const number = "9007199254740993"
+	srv := httptest.NewServer(eventsFixture(t, "", func(w http.ResponseWriter, r *http.Request, q eventRequest) {
+		sendReady(w, q.ID, nil, false)
+		item := issue("id", "large", nil)
+		item["data"] = map[string]any{"title": "large", "score": json.Number(number)}
+		sendFrame(w, q.ID, "event", item)
+	}))
+	defer srv.Close()
+	source := disposableSource(srv.URL + "/mcp")
+	source.Fields = []string{"score"}
+	dir, id := eventsHome(t, source)
+	l := eventListener{ctx: t.Context(), source: source, id: id, state: &eventState{}, tracker: &Bridge{dir: dir}}
+	done := errors.New("checked")
+	err := streamEvents(t.Context(), source.Endpoint, "", source.Type, source.Arguments, nil, func(f eventFrame) error {
+		if err := l.receive(f); err != nil {
+			return err
+		}
+		if f.Kind == "active" {
+			return nil
+		}
+		equal(t, "integer field passes schema", f.Kind, "event")
+		_, msg := l.prepare("codex")
+		if !strings.Contains(msg, "\"score\":"+number+"}") {
+			t.Fatal("event integer changed or converted to string")
+		}
+		return done
+	})
+	if !errors.Is(err, done) {
+		t.Fatalf("expected a validated event, got %v", err)
+	}
+}
+
 func TestEventsCancelledStream(t *testing.T) {
 	closed := make(chan struct{})
 	srv := httptest.NewServer(eventsFixture(t, "", func(w http.ResponseWriter, r *http.Request, q eventRequest) {
@@ -311,7 +367,8 @@ func TestEventsUnauthenticatedErrors(t *testing.T) {
 		}))
 		_, err := listEventTypes(t.Context(), srv.URL+"/mcp", "")
 		srv.Close()
-		if err == nil || strings.Contains(err.Error(), secret) {
+		var failure *eventError
+		if !errors.As(err, &failure) || !failure.Reapprove || strings.Contains(err.Error(), secret) {
 			t.Fatal("authorization error exposed upstream text")
 		}
 	}

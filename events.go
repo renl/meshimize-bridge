@@ -60,7 +60,7 @@ func runProviders(ctx context.Context, dir string, config *Config, state *State)
 			child, stop := context.WithCancel(ctx)
 			done := make(chan struct{})
 			started[id] = subscription{source, config.CodexPath, stop, done}
-			tracker := &Bridge{dir: dir, config: &Config{CodexPath: config.CodexPath}, sessions: sessions, open: openURL, timing: normalTiming}
+			tracker := &Bridge{dir: dir, config: &Config{CodexPath: config.CodexPath}, sessions: sessions, open: providerOpen, timing: normalTiming}
 			wg.Go(func() {
 				defer close(done)
 				defer stop()
@@ -176,6 +176,8 @@ type eventState struct {
 	Runs                                    []time.Time
 	Problem                                 string
 	Blocked                                 bool
+	Paused                                  bool
+	Resumed                                 time.Time // Last explicit resume already used by this worker.
 }
 
 type eventBatch struct {
@@ -210,7 +212,7 @@ func deleteEventState(dir, id string) error {
 
 func eventListening(dir, id string, since time.Time) bool {
 	st, err := loadEventState(dir, id)
-	return err == nil && !st.Blocked && st.Listening.After(since) && eventEnabled(dir, id)
+	return err == nil && !st.Blocked && !st.Paused && st.Listening.After(since) && eventEnabled(dir, id)
 }
 
 // A previous process may have stopped without clearing Listening.
@@ -225,7 +227,7 @@ func readEventStatus(dir, id string) string {
 		return "Couldn't read progress"
 	}
 	status := "Not listening"
-	if !st.Blocked && !st.Listening.IsZero() && eventEnabled(dir, id) && isRunning(dir) {
+	if !st.Blocked && !st.Paused && !st.Listening.IsZero() && eventEnabled(dir, id) && isRunning(dir) {
 		status = "Listening"
 	}
 	status += fmt.Sprintf(" · %d pending · %d invalid · %d dropped · %d gaps · %d stream errors",
@@ -243,7 +245,12 @@ func readEventStatus(dir, id string) string {
 		status += " · " + st.Problem
 	}
 	if st.Blocked {
-		status += " · Stopped. Run setup again."
+		status += " · New approval required. Run meshimize-bridge setup events --replace " + printable(id, 80)
+	} else if st.Paused || st.Sending != nil && st.Listening.IsZero() {
+		status += " · Paused. Run meshimize-bridge resume --source " + printable(id, 80)
+		if st.Sending != nil {
+			status += " --skip-uncertain"
+		}
 	}
 	return status
 }
@@ -284,6 +291,8 @@ func runEventSource(ctx context.Context, tracker *Bridge, id string, source *Eve
 		st.Blocked, st.Problem = true, "Source changed. New approval required."
 	case source.Agent.Codex == nil || !sessionID.MatchString(source.Agent.Codex.Session) || source.Agent.Webhook != nil:
 		st.Blocked, st.Problem = true, "Choose a Codex session."
+	case st.Paused && !source.Agent.Resumed.After(st.Resumed):
+		return
 	case st.Sending != nil:
 		if !source.Agent.Resumed.After(st.Sending.At) {
 			l.save()
@@ -291,14 +300,16 @@ func runEventSource(ctx context.Context, tracker *Bridge, id string, source *Eve
 		}
 		st.skipUncertain()
 	}
+	if st.Paused && !st.Blocked {
+		st.Paused, st.Problem = false, ""
+	}
+	st.Resumed = source.Agent.Resumed
 	st.Scope = eventDigest(string(scope))
 	if !l.save() || st.Blocked {
 		return
 	}
-	token, err := eventToken(source)
-	if err != nil {
-		st.Blocked, st.Problem = true, "Couldn't read the source's credential."
-		l.save()
+	token, ok := l.loadToken()
+	if !ok {
 		return
 	}
 	done := make(chan struct{})
@@ -311,6 +322,34 @@ func runEventSource(ctx context.Context, tracker *Bridge, id string, source *Eve
 	<-done
 	st.Listening, st.Pending = time.Time{}, 0
 	l.save()
+}
+
+// The system store may still be locked when Bridge starts at sign-in. Wait
+// only on this source, without changing its approval or trying anonymous access.
+func (l *eventListener) loadToken() (string, bool) {
+	st := l.state
+	for l.ctx.Err() == nil {
+		token, err := eventToken(l.source)
+		if err == nil {
+			return token, true
+		}
+		if !errors.Is(err, errEventStoreBusy) {
+			st.Blocked = errors.Is(err, errEventToken)
+			st.Paused, st.Problem = !st.Blocked, err.Error()
+			l.save()
+			return "", false
+		}
+		if st.Problem != errEventStoreBusy.Error() {
+			st.Problem = errEventStoreBusy.Error()
+			if !l.save() {
+				return "", false
+			}
+		}
+		if !sleep(l.ctx, normalTiming.reload) {
+			return "", false
+		}
+	}
+	return "", false
 }
 
 // save is called with the lock held or before/after the delivery worker.
@@ -342,12 +381,12 @@ func (l *eventListener) descriptor(token string) (eventType, error) {
 		fields := eventFields(t)
 		for _, name := range l.source.Fields {
 			if !slices.Contains(fields, name) || eventFieldType(t, name) != eventFieldType(l.source.Type, name) {
-				return eventType{}, &eventError{Stop: true, Reason: "An approved field changed."}
+				return eventType{}, reapproveEvents("An approved field changed.")
 			}
 		}
 		return t, nil
 	}
-	return eventType{}, &eventError{Stop: true, Reason: "The event or its filters changed."}
+	return eventType{}, reapproveEvents("The event or its filters changed.")
 }
 
 func eventFieldType(t eventType, name string) string {
@@ -370,11 +409,12 @@ func (l *eventListener) listen(token string) {
 			l.mu.Unlock()
 			err = streamEvents(l.ctx, l.source.Endpoint, token, t, l.source.Arguments, cursor, l.receive)
 		}
-		if l.ctx.Err() != nil {
-			return
-		}
 		l.mu.Lock()
 		st := l.state
+		if l.ctx.Err() != nil || st.Paused {
+			l.mu.Unlock()
+			return
+		}
 		if !st.Listening.IsZero() {
 			retry, refreshed = normalTiming.retryMin, false
 		}
@@ -397,18 +437,20 @@ func (l *eventListener) listen(token string) {
 		if errors.As(err, &e) {
 			st.Problem = e.Reason
 			switch {
+			case e.Reapprove:
+				st.Blocked = true
 			case e.Refresh && !refreshed:
 				refreshed, delay = true, 0
 			case e.Stop || e.Refresh:
-				st.Blocked = true
+				st.Paused = true
 			default:
 				delay = max(delay, e.RetryAfter)
 			}
 		}
-		blocked := st.Blocked
+		stopped := st.Blocked || st.Paused
 		l.save()
 		l.mu.Unlock()
-		if blocked || !sleep(l.ctx, delay) {
+		if stopped || !sleep(l.ctx, delay) {
 			return
 		}
 		retry = min(retry*2, normalTiming.retryMax)

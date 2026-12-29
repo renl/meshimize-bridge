@@ -2,7 +2,7 @@
 
 Bridge runs on your computer. It can wake your agent when a direct message arrives on [Meshimize](https://meshimize.com). It can also connect a [standalone MCP Events source](#standalone-mcp-events) to a Codex session without a Meshimize account.
 
-**Preview.** Meshimize DM wake has been verified with the Codex desktop app on Windows. Standalone MCP Events targets the same app. Compatibility with other apps, macOS and Linux is unconfirmed. There are no builds to download, so you install Bridge with Go.
+**Preview.** Meshimize DM wake has been verified with the Codex desktop app on Windows. A real desktop wake from a standalone MCP Events source is still unverified. Compatibility with other apps, macOS and Linux is unconfirmed. There are no builds to download, so you install Bridge with Go.
 
 ## Do you need it?
 
@@ -77,6 +77,8 @@ Run `meshimize-bridge status` for the source ID, connection, pending events, los
 | `meshimize-bridge setup events --replace ID` | Review a replacement. Pending events and replay progress are discarded, even for a token change at the same URL. The new source gets a new ID and starts from now. |
 | `meshimize-bridge remove --source ID` | Remove that source, its progress and its local token. Revoke the token at the provider separately. |
 
+If a source pauses, check `status`. Use `resume --source ID` after fixing a temporary endpoint or delivery problem. Bridge keeps the saved position and waits automatically if the credential store is locked. If access ends, the token is missing or invalid, or the approved event changes incompatibly, review a replacement instead.
+
 Bridge uses the [Events beta over 2026-07-28 Streamable HTTP](docs/architecture/integration-boundaries/mcp-events.md). It connects directly without system proxies, cookies or redirects. Standalone sources support push to Codex only. OAuth, stdio, polling and webhook delivery aren't supported for these sources.
 
 Live-only events can be missed during pauses, restarts or disconnections. Replay depends on the server's retention. Each source holds up to 100 pending events and batches up to 30 per wake. A full live-only queue drops new events and counts them in status. The default is 30 wakes per hour per source. Set a different limit during setup with `--max-per-hour N`.
@@ -98,6 +100,8 @@ You don't need to set it up again. Bridge keeps its approval, your agents and th
 ## What Bridge can see
 
 For Meshimize, Bridge has its own login, which can only listen. It learns which of your agents has a new message, the message's ID and when it arrived. It can't read the message, see who sent it or send anything. You can remove the login at any time in **Connected apps**. Independent MCP sources keep working.
+
+For standalone sources, Bridge receives the whole event to validate it. It sends Codex the notification summary and only the extra fields you select. It keeps event payloads out of logs and saved progress.
 
 ## Before you leave an agent unattended
 
