@@ -9,9 +9,8 @@ the usual permissions. Compatibility needs the end-to-end proof below.
 ## Owner experience
 
 1. In `setup`, choose **MCP Events** or the existing **Meshimize** option.
-   Give the source a local name and confirm its MCP endpoint before
-   discovery. Allow anonymous HTTPS, or HTTP only on literal loopback. Reject URL
-   credentials, redirects and ambient credentials. Explain unsupported auth.
+   Name the source and choose anonymous access or a fixed bearer token.
+   Confirm the exact MCP endpoint and sign-in mode before discovery.
 2. Show supported event types. Select one, supply its filters and choose a
    Codex session. Preview the source, event, arguments, destination, wake
    instruction, data fields and hourly limit. Explain model usage and any
@@ -31,11 +30,28 @@ Give each provider separate settings, state and workers. A lost Meshimize
 approval or refreshed agent list cannot stop or erase Events subscriptions.
 An Events failure cannot stop DM delivery. Keep whole-Bridge removal explicit.
 
-The proposed first release supports anonymous Events endpoints only.
-Leave bearer tokens and OAuth for a separate decision. Exclude stdio,
-legacy HTTP+SSE, polling and incoming MCP webhooks. Never silently change
-transport or sign-in mode. Update the README with both setup paths and
-their limits when the implementation ships.
+### Endpoint and credential handling
+
+- Allow anonymous HTTPS, or anonymous HTTP only on a literal loopback IP.
+  Require verified HTTPS for a fixed token, even on loopback. Reject URL
+  credentials, query strings, fragments and redirects. Never inherit credentials,
+  cookies or proxy settings from the environment.
+- Read a token only from a masked interactive prompt. Store it only in the
+  operating system credential store under a dedicated reference. Persist
+  only that reference in settings. If hidden input or secure storage is
+  unavailable, explain the problem and stop. Never fall back to a file.
+- Send the token only in the Authorization header on requests to the exact
+  confirmed endpoint, including discovery and reconnects. Changing the
+  endpoint requires new approval and separate credentials. Never share a
+  login with Meshimize or forward credentials to another address.
+- Keep tokens out of flags, files, logs, errors, status and Codex messages.
+  Do not echo remote errors or response bodies. On missing credentials or
+  HTTP 401/403, stop that source and explain how to reconfigure it. Do not
+  downgrade to anonymous. On cancellation, discard newly entered secrets.
+  On removal, delete only the dedicated entry and report cleanup failures.
+
+Exclude OAuth, stdio, legacy HTTP+SSE, polling and incoming MCP webhooks.
+Update the README with both setup paths and their limits when implemented.
 
 ## Connection contract
 
@@ -131,6 +147,7 @@ Leave other sessions, credentials and startup entries alone.
 | Check | Required observation |
 | --- | --- |
 | Standalone wake | In a clean isolated profile without Meshimize credentials, run [Everything 2.5.1](https://github.com/modelcontextprotocol/servers/releases/tag/v2.10.0) on loopback. Subscribe only to [custom-event](https://github.com/modelcontextprotocol/servers/blob/v2.10.0/src/everything/server/events.ts). Opt in only to the synthetic `message` field. Observe correlated active and an idle session. A second client calls [trigger-event](https://github.com/modelcontextprotocol/servers/blob/v2.10.0/src/everything/tools/trigger-event.ts) once with a fresh marker. Exactly one unprompted turn in the selected session contains the marker and matching batch ID. No other session wakes. Expect a null cursor. This check makes no replay claim. |
+| Token isolation | Use a disposable TLS server, synthetic token and isolated credential store. Check exact-target authorization for discovery, listing, stream and reconnect. Reject HTTP, invalid certificates, redirects including same-host path changes, unmasked input and unavailable storage. Check cancellation, removal and 401/403. Assert no token in files, arguments, diagnostics or wake text. Keep native Meshimize and anonymous delivery independent. |
 | Recovery | Separately restart a clock-tick listener within the last 100 ticks and again after more than 100 ticks. Verify replay without duplicates, then a reported gap. Check a missed live-only event, absent cursors, pending heartbeats, queue overflow, hourly cap and an unclear queue outcome across restart. Resume explicitly and verify that later events progress without repeating the uncertain batch. |
 | Control and privacy | Cancel setup, pause while busy, resume and remove. Exercise recoverable error, final result and termination. Skip bad data between valid events, count it once and accept additive fields without exposing them. Verify one header refresh and retry, quota backoff and isolation of oversized, mismatched or unauthorized events. Verify no Meshimize traffic in standalone mode and no new permissions from instruction-like data. In a mixed fixture, remove Meshimize approval while another source runs and vice versa. |
 | Existing DM flow | Use 21 queued synthetic DMs with a newest-first connector lacking `after`. Match the first 20 listed IDs across two pages. Use only the recipient on the first read, then the same recipient and `cursor` set to `next_cursor`. Exclude the newer unlisted ID until its own hint. Check sender IDs, listed order, repeated hints, unresolved IDs and gap reporting. Keep the existing `after` path covered. |
