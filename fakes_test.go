@@ -22,6 +22,8 @@ import (
 
 // The test program also stands in for codex and for the installed Bridge.
 func TestMain(m *testing.M) {
+	// Even a detached test copy must never launch the real desktop app.
+	providerOpen = func(string) error { return nil }
 	if dir := os.Getenv("FAKE_CODEX"); dir != "" && len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "queue", "app-server":
