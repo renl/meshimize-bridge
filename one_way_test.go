@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -165,7 +166,7 @@ func TestANewAssignmentNeedsANewConfirmation(t *testing.T) {
 				equal(t, "refused streams", m.count(func() int { return m.refused }), 1)
 				eventually(t, "a stream", func() bool { return m.count(func() int { return len(m.streams) }) == 1 })
 			}
-			m.oneWay(agentA)
+			missed := m.oneWay(agentA)
 			dm := m.dm(agentA)
 			b.ran(agentA, runCompleted)
 			equal(t, "Ada's hints", ids(codex.hints(sessionA)), dm)
@@ -174,10 +175,10 @@ func TestANewAssignmentNeedsANewConfirmation(t *testing.T) {
 			b.ran(agentB, runCompleted)
 			equal(t, "Ben's hints", ids(codex.hints(sessionB)), event)
 
-			// A new confirmation starts from there.
+			// A new confirmation also brings the event that Ada missed.
 			change(t, dir, func(c *Config) { c.Agents[agentA].OneWayEvents = assignA2 })
 			event = m.oneWay(agentA)
-			eventually(t, "an event", func() bool { return ids(codex.hints(sessionA)) == dm+" "+event })
+			eventually(t, "an event", func() bool { return ids(codex.hints(sessionA)) == dm+" "+missed+" "+event })
 			if out := statusText(t, dir); strings.Contains(out, "Off, because") {
 				t.Fatal(out)
 			}
@@ -283,6 +284,132 @@ func TestHintTextForOneWayEvents(t *testing.T) {
 		}
 	}
 }
+
+// Checks without events must not move the position for events, whether they were
+// on before or not.
+func TestTurningEventsOnFindsEarlierEventsWithoutRepeatingMessages(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		first string // The confirmed assignment at the start.
+	}{{"for the first time", ""}, {"again", assignA}} {
+		t.Run(test.name, func(t *testing.T) {
+			m, codex := withEvents(t), newCodexApp(t, fakeMode{Turns: "auto"})
+			dir := newHome(t, m, map[string]*Agent{agentA: withOneWay(codexAt(sessionA), test.first)})
+			before := m.oneWay(agentA) // From before the first setup.
+			b := startBridge(t, dir, nil)
+			b.listen()
+			first := m.dm(agentA)
+			b.ran(agentA, runCompleted)
+			must(t, b.stop())
+
+			event := m.oneWay(agentA)
+			change(t, dir, func(c *Config) { c.Agents[agentA].OneWayEvents = "" })
+			dm := m.dm(agentA)
+			b = startBridge(t, dir, nil)
+			b.listen()
+			eventually(t, "the DM", func() bool { return b.agent(agentA).Position.MessageID == dm })
+			b.ran(agentA, runCompleted)
+			must(t, b.stop())
+
+			change(t, dir, func(c *Config) { c.Agents[agentA].OneWayEvents = assignA })
+			last := m.oneWay(agentA)
+			b = startBridge(t, dir, nil)
+			b.listen()
+			eventually(t, "the last event", func() bool { return b.agent(agentA).Position.MessageID == last })
+			b.ran(agentA, runCompleted)
+			must(t, b.stop())
+			b = startBridge(t, dir, nil)
+			b.listen()
+			time.Sleep(150 * time.Millisecond)
+			got := ids(codex.hints(sessionA))
+			equal(t, "hints", got, strings.Join([]string{first, dm, event, last}, " "))
+			equal(t, "an event from before the setup", strings.Contains(got, before), false)
+		})
+	}
+}
+
+// State from a version without events has no position for them. The backlog here
+// is longer than a page and has pages with nothing new.
+func TestCatchesUpOnEventsAcrossPages(t *testing.T) {
+	m, codex := withEvents(t), newCodexApp(t, fakeMode{Turns: "auto"})
+	dir := newHome(t, m, map[string]*Agent{agentA: withOneWay(codexAt(sessionA), assignA)})
+	var want []string
+	for n := range 70 {
+		if n == 45 || n == 46 || n == 69 {
+			want = append(want, m.oneWay(agentA))
+		} else {
+			m.dm(agentA)
+		}
+	}
+	covered := m.messages[agentA][64]
+	for _, p := range m.messages[agentA][65:69] {
+		want = append(want, p.MessageID)
+	}
+	want = append(want[:2], append(want[3:], want[2])...) // In the order of arrival.
+	must(t, writeJSON(statePath(dir), State{Agents: map[string]*AgentState{
+		agentA: {Position: &covered, CaughtUp: time.Now()},
+	}}))
+	b := startBridge(t, dir, nil)
+	b.listen()
+	eventually(t, "the last event", func() bool { return b.agent(agentA).Position.MessageID == want[len(want)-1] })
+	b.ran(agentA, runCompleted)
+	hints := codex.hints(sessionA)
+	equal(t, "hints", ids(hints), strings.Join(want, " "))
+	for _, h := range hints {
+		equal(t, "gap", h.PossibleGap, false)
+	}
+}
+
+// The answer about a refused stream can be older than the owner's settings.
+func TestAnOldAnswerCannotEndANewConfirmation(t *testing.T) {
+	m, codex := withEvents(t), newCodexApp(t, fakeMode{Turns: "auto"})
+	dir := newHome(t, m, map[string]*Agent{
+		agentA: withOneWay(codexAt(sessionA), assignA),
+		agentB: withOneWay(codexAt(sessionB), assignB),
+	})
+	m.setAgents(NamedAgent{agentB, "Ben", assignB})
+	asked, release := make(chan struct{}, 10), make(chan struct{})
+	b := startBridge(t, dir, func(b *Bridge) {
+		next := b.api.client.Transport
+		b.api.client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+			res, err := next.RoundTrip(r)
+			if err == nil && r.URL.Path == "/api/v1/bridge" {
+				asked <- struct{}{}
+				<-release
+			}
+			return res, err
+		})
+	})
+	select {
+	case <-asked:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Bridge didn't ask")
+	}
+	m.setAgents(NamedAgent{agentA, "Ada", assignA2}, NamedAgent{agentB, "Ben", assignB})
+	change(t, dir, func(c *Config) { c.Agents[agentA].OneWayEvents = assignA2 })
+	selected := func() []string {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return b.assignments()
+	}
+	eventually(t, "the new settings", func() bool { return slices.Contains(selected(), assignA2) })
+	close(release)
+	b.listen()
+	eventually(t, "both agents' positions", func() bool {
+		return b.agent(agentA).Position != nil && b.agent(agentB).Position != nil
+	})
+	forA, forB := m.oneWay(agentA), m.oneWay(agentB)
+	b.ran(agentA, runCompleted)
+	b.ran(agentB, runCompleted)
+	equal(t, "Ada's hints", ids(codex.hints(sessionA)), forA)
+	equal(t, "Ben's hints", ids(codex.hints(sessionB)), forB)
+	equal(t, "selected", strings.Join(selected(), " "), assignA2+" "+assignB)
+	equal(t, "refused streams", m.count(func() int { return m.refused }), 1)
+}
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestSetupAsksAboutOneWayEvents(t *testing.T) {
 	m := withEvents(t)

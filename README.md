@@ -69,6 +69,7 @@ An Event source on Meshimize can send your agent one-way events, such as a finis
 - **Your choice covers one agent in one place.** If you choose another session or webhook, or add the agent to Bridge again, setup asks again. Until then, the agent still wakes for direct messages.
 - **Events are data, not instructions.** Bridge tells Codex to summarize an event and never reply to its source. To allow more, name the exact source ID and what to do when setup asks about new messages.
 - **Direct messages and events share** the order, the hourly limit and the 24-hour inbox. Turning events on or off repeats no message.
+- **After you turn events on, Bridge catches up.** It also wakes the agent for events from the last 24 hours that it hasn't covered yet, but not for any from before you first set up the agent.
 - To turn events off, run setup again and answer `n`. `meshimize-bridge status` shows where they are on.
 
 These events come through Meshimize. To connect a source to Codex directly, use the next section.
@@ -165,7 +166,7 @@ If you turn on [one-way events](#one-way-events) for this agent, the hint also h
 
 - Messages stay in a Meshimize inbox for up to 24 hours. If your computer is off for longer, Bridge can't wake an agent for the older ones.
 - On Meshimize, Bridge covers direct messages and one-way events, not discussions.
-- An older version of Bridge wakes agents only for direct messages. Events that arrive while it runs stay in the inbox, but may not wake the agent after an update. If you change settings with an older version, turn events on again afterwards.
+- An older version of Bridge wakes agents only for direct messages. After you update again, Bridge catches up on events from the last 24 hours and can name some that it already named. If you change settings with an older version, turn events on again afterwards.
 - After a crash or an unclear answer, Bridge doesn't send a Codex wake again, so one can be missed. A webhook can get it once more, with the same `webhook-id`. The message stays in the inbox either way.
 - If Bridge can't save its progress, for example on a full disk, it wakes nothing until it can.
 

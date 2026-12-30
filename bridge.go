@@ -140,7 +140,7 @@ func (b *Bridge) Run(ctx context.Context) error {
 			return b.handle(ctx, e)
 		})
 		if errors.Is(err, errNotSelected) {
-			err = b.checkAssignments(ctx)
+			err = b.checkAssignments(ctx, events)
 		}
 		if ctx.Err() != nil {
 			err = context.Cause(ctx)
@@ -192,7 +192,8 @@ func (b *Bridge) handle(ctx context.Context, e Event) error {
 			for id, agent := range b.config.Agents {
 				// Messages from before the first setup don't wake the agent.
 				if st := b.state.Agents[id]; st != nil && st.Position == nil && agent.ready() {
-					st.Position, st.CaughtUp = &Position{data.Now, zeroID}, time.Now()
+					start := Position{data.Now, zeroID}
+					st.Position, st.Events, st.CaughtUp = &start, &start, time.Now()
 				}
 			}
 			for _, w := range b.workers {
@@ -326,15 +327,16 @@ func (b *Bridge) end(assignments ...string) {
 	b.state.Ended = kept
 }
 
-// checkAssignments finds out which confirmed assignments ended, so that one of
-// them can't keep the other agents from their messages.
-func (b *Bridge) checkAssignments(ctx context.Context) error {
+// checkAssignments finds out which of the refused assignments ended, so that one
+// of them can't keep the other agents from their messages. The answer can be older
+// than the settings, so it says nothing about any other assignment.
+func (b *Bridge) checkAssignments(ctx context.Context, refused []string) error {
 	session, err := b.api.Session(ctx)
 	if err != nil {
 		return err
 	}
 	b.update(func() {
-		for _, id := range b.assignments() {
+		for _, id := range refused {
 			if !slices.ContainsFunc(session.Agents, func(a NamedAgent) bool { return a.Assignment == id }) {
 				b.end(id)
 			}
@@ -519,10 +521,7 @@ func (b *Bridge) step(ctx context.Context, id string, w *worker) (again bool, er
 
 	next, more := now.Sending, true
 	if next == nil {
-		// One position serves both kinds. Without events, claim lets no hint out once
-		// the owner has confirmed them, so this position is never past an event that
-		// was accepted after that.
-		waiting, err := b.api.Waiting(ctx, id, *now.Position, events)
+		waiting, through, err := b.waiting(ctx, id, now, events)
 		switch {
 		case errors.Is(err, errRemoved):
 			b.quit(err)
@@ -547,11 +546,14 @@ func (b *Bridge) step(ctx context.Context, id string, w *worker) (again bool, er
 		if len(waiting.Messages) == 0 {
 			b.updateAgent(id, w, func(st *AgentState) {
 				st.Problem, st.Gap = "", gap
-				b.caughtUp(st, w)
+				st.checked(through)
+				if !waiting.More {
+					b.caughtUp(st, w)
+				}
 			})
-			return false, nil
+			return waiting.More, nil
 		}
-		next = &Sending{At: time.Now(), Messages: waiting.Messages[:min(len(waiting.Messages), maxPerHint)], Gap: gap, Events: events}
+		next = &Sending{At: time.Now(), Messages: waiting.Messages[:min(len(waiting.Messages), maxPerHint)], Gap: gap, Events: events, Through: through}
 		if agent.Codex != nil {
 			next.Session = agent.Codex.Session
 		}
@@ -602,6 +604,54 @@ func (b *Bridge) step(ctx context.Context, id string, w *worker) (again bool, er
 	return more || next.Session != "", nil
 }
 
+// waiting lists what the agent hasn't been woken for. With events, it also gives
+// where the check ended.
+//
+// Events have their own position, because a check without them can't say anything
+// about them. After such checks, that position is behind, and some direct messages
+// since then already had a hint. A second list without events tells which.
+func (b *Bridge) waiting(ctx context.Context, id string, now AgentState, events string) (*Waiting, *Position, error) {
+	if events == "" {
+		found, err := b.api.Waiting(ctx, id, *now.Position, "")
+		return found, nil, err
+	}
+	// Without a position, start before the oldest event that can still be read.
+	from := Position{time.Now().Add(-2 * inboxWindow).UTC().Format(timeFormat), zeroID}
+	if now.Events != nil {
+		from = *now.Events
+	}
+	var direct []Position
+	if now.Position.after(from) {
+		// Both lists start at the same place and have the same size, so this one has
+		// every direct message of the other. Get it first, in case one expires.
+		found, err := b.api.Waiting(ctx, id, from, "")
+		if err != nil {
+			return nil, nil, err
+		}
+		direct = found.Messages
+	}
+	found, err := b.api.Waiting(ctx, id, from, events)
+	if err != nil || len(found.Messages) == 0 {
+		return found, nil, err
+	}
+	through := found.Messages[len(found.Messages)-1]
+	found.Messages = slices.DeleteFunc(found.Messages, func(p Position) bool {
+		return !p.after(*now.Position) && slices.ContainsFunc(direct, func(d Position) bool { return d.MessageID == p.MessageID })
+	})
+	return found, &through, nil
+}
+
+// checked saves where a check with events ended. It covers direct messages too.
+func (st *AgentState) checked(through *Position) {
+	if through == nil {
+		return
+	}
+	st.Events = through
+	if through.after(*st.Position) {
+		st.Position = through
+	}
+}
+
 // record saves how a hint went. The result is unknown if it wasn't accepted.
 func (b *Bridge) record(id string, w *worker, s Sending, at time.Time, accepted, caughtUp bool) {
 	last := s.Messages[len(s.Messages)-1]
@@ -618,7 +668,11 @@ func (b *Bridge) record(id string, w *worker, s Sending, at time.Time, accepted,
 	}
 	log.Printf("%s: hint for %d messages, accepted: %t", id, hint.Messages, accepted)
 	b.updateAgent(id, w, func(st *AgentState) {
-		st.Position, st.Hint, st.Sending, st.Problem, st.Gap = &last, hint, nil, "", false
+		if s.Events == "" {
+			st.Position = &last
+		}
+		st.checked(s.Through)
+		st.Hint, st.Sending, st.Problem, st.Gap = hint, nil, "", false
 		st.Runs = append(recent(st.Runs), at)
 		if caughtUp {
 			b.caughtUp(st, w)
