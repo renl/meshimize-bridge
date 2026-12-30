@@ -40,7 +40,11 @@ type Agent struct {
 	Webhook     *Webhook `json:"webhook,omitempty"`
 	Instruction string   `json:"instruction,omitempty"`
 	MaxPerHour  int      `json:"max_per_hour,omitempty"`
-	Paused      bool     `json:"paused,omitempty"`
+	// OneWayEvents is the assignment for which the owner confirmed that this
+	// destination can read one-way events. A new assignment or destination needs
+	// a new confirmation. Without one, Bridge asks only for direct messages.
+	OneWayEvents string `json:"one_way_events,omitempty"`
+	Paused       bool   `json:"paused,omitempty"`
 	// Resumed clears an error that stopped this agent before that time.
 	Resumed time.Time `json:"resumed,omitzero"`
 }
@@ -91,12 +95,17 @@ type State struct {
 	Problem   string                 `json:"problem,omitempty"`
 	Version   string                 `json:"version,omitempty"`
 	Agents    map[string]*AgentState `json:"agents"`
+	// Ended lists confirmed assignments that Meshimize no longer accepts.
+	Ended []string `json:"ended_assignments,omitempty"`
 }
 
 type AgentState struct {
 	Name string `json:"name"`
 	// Position is the last message named in an accepted hint.
 	Position *Position `json:"position,omitempty"`
+	// Events is how far Bridge has checked with one-way events included. Hints from
+	// checks without them never move it.
+	Events *Position `json:"events_position,omitempty"`
 	// CaughtUp is when Bridge last knew that nothing was waiting.
 	CaughtUp time.Time `json:"caught_up,omitzero"`
 	// Gap is a possible gap that no hint has reported yet.
@@ -116,6 +125,10 @@ type Sending struct {
 	Messages []Position `json:"messages"`
 	Gap      bool       `json:"gap,omitempty"`
 	Session  string     `json:"session,omitempty"` // Empty for a webhook.
+	// Events is the assignment whose one-way events this hint may name.
+	Events string `json:"events,omitempty"`
+	// Through is where that check ended, which can be past the last message here.
+	Through *Position `json:"through,omitempty"`
 	// Repeated is set before a webhook gets the hint a second time. There is no third.
 	Repeated bool `json:"repeated,omitempty"`
 }
@@ -136,6 +149,15 @@ type HintState struct {
 type Position struct {
 	AcceptedAt string `json:"accepted_at"`
 	MessageID  string `json:"message_id"`
+}
+
+func (p Position) after(q Position) bool {
+	a, errA := time.Parse(time.RFC3339Nano, p.AcceptedAt)
+	b, errB := time.Parse(time.RFC3339Nano, q.AcceptedAt)
+	if errA != nil || errB != nil || a.Equal(b) {
+		return p.MessageID > q.MessageID
+	}
+	return a.After(b)
 }
 
 // home is the folder for Bridge's own files.

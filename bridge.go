@@ -9,6 +9,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"os"
+	"slices"
 	"sync"
 	"time"
 )
@@ -131,10 +132,16 @@ func (b *Bridge) Run(ctx context.Context) error {
 	retry := b.timing.retryMin
 	for {
 		opened := false
-		err := b.api.Stream(ctx, func(e Event) error {
+		b.mu.Lock()
+		events := b.assignments()
+		b.mu.Unlock()
+		err := b.api.Stream(ctx, events, func(e Event) error {
 			opened = opened || e.Name == "ready"
 			return b.handle(ctx, e)
 		})
+		if errors.Is(err, errNotSelected) {
+			err = b.checkAssignments(ctx, events)
+		}
 		if ctx.Err() != nil {
 			err = context.Cause(ctx)
 		}
@@ -185,7 +192,8 @@ func (b *Bridge) handle(ctx context.Context, e Event) error {
 			for id, agent := range b.config.Agents {
 				// Messages from before the first setup don't wake the agent.
 				if st := b.state.Agents[id]; st != nil && st.Position == nil && agent.ready() {
-					st.Position, st.CaughtUp = &Position{data.Now, zeroID}, time.Now()
+					start := Position{data.Now, zeroID}
+					st.Position, st.Events, st.CaughtUp = &start, &start, time.Now()
 				}
 			}
 			for _, w := range b.workers {
@@ -194,7 +202,16 @@ func (b *Bridge) handle(ctx context.Context, e Event) error {
 			}
 		})
 	case "agents":
-		b.update(func() { b.setAgents(ctx, data.Agents) })
+		b.update(func() {
+			b.setAgents(ctx, data.Agents)
+			// A check finds out whether a confirmed assignment ended.
+			for id, w := range b.workers {
+				if b.events(b.config.Agents[id]) != "" {
+					w.clear = false
+					w.poke()
+				}
+			}
+		})
 		if b.needsPosition() {
 			return errors.New("an agent was added")
 		}
@@ -275,6 +292,59 @@ func (b *Bridge) needsPosition() bool {
 	return false
 }
 
+// events is the assignment for which this agent gets one-way events, or empty.
+// It needs the lock.
+func (b *Bridge) events(a *Agent) string {
+	if a == nil || !a.ready() || slices.Contains(b.state.Ended, a.OneWayEvents) {
+		return ""
+	}
+	return a.OneWayEvents
+}
+
+// assignments needs the lock.
+func (b *Bridge) assignments() []string {
+	var all []string
+	for _, a := range b.config.Agents {
+		if id := b.events(a); id != "" {
+			all = append(all, id)
+		}
+	}
+	slices.Sort(all)
+	return all
+}
+
+// end goes back to direct messages only, until the owner confirms events again.
+// It needs the lock.
+func (b *Bridge) end(assignments ...string) {
+	var kept []string
+	for _, id := range append(b.state.Ended, assignments...) {
+		for _, a := range b.config.Agents {
+			if a != nil && id != "" && a.OneWayEvents == id && !slices.Contains(kept, id) {
+				kept = append(kept, id)
+			}
+		}
+	}
+	b.state.Ended = kept
+}
+
+// checkAssignments finds out which of the refused assignments ended, so that one
+// of them can't keep the other agents from their messages. The answer can be older
+// than the settings, so it says nothing about any other assignment.
+func (b *Bridge) checkAssignments(ctx context.Context, refused []string) error {
+	session, err := b.api.Session(ctx)
+	if err != nil {
+		return err
+	}
+	b.update(func() {
+		for _, id := range refused {
+			if !slices.ContainsFunc(session.Agents, func(a NamedAgent) bool { return a.Assignment == id }) {
+				b.end(id)
+			}
+		}
+	})
+	return errors.New("the agents on this Bridge changed")
+}
+
 // update changes the state and saves it.
 func (b *Bridge) update(change func()) {
 	b.mu.Lock()
@@ -309,6 +379,9 @@ func (b *Bridge) watchSettings(ctx context.Context, restarted time.Time) {
 	if info, err := os.Stat(configPath(b.dir)); err == nil {
 		last = info.ModTime()
 	}
+	b.mu.Lock()
+	listed := b.assignments()
+	b.mu.Unlock()
 	missing := 0
 	for sleep(ctx, b.timing.reload) {
 		info, err := os.Stat(configPath(b.dir))
@@ -339,11 +412,14 @@ func (b *Bridge) watchSettings(ctx context.Context, restarted time.Time) {
 		}
 		b.mu.Lock()
 		b.config = config
+		events := b.assignments()
+		changed := !slices.Equal(events, listed)
+		listed = events
 		for _, w := range b.workers {
 			w.poke()
 		}
 		b.mu.Unlock()
-		if b.needsPosition() {
+		if changed || b.needsPosition() {
 			b.api.Reopen()
 		}
 	}
@@ -408,7 +484,7 @@ func (b *Bridge) step(ctx context.Context, id string, w *worker) (again bool, er
 		b.mu.Unlock()
 		return false, nil
 	}
-	now := *st
+	now, events := *st, b.events(agent)
 	b.mu.Unlock()
 
 	if now.Hint != nil && now.Hint.Session != "" {
@@ -426,6 +502,11 @@ func (b *Bridge) step(ctx context.Context, id string, w *worker) (again bool, er
 		b.record(id, w, *s, s.At, false, false)
 		return true, nil
 	}
+	// The owner changed what this webhook may get. Look again instead of repeating.
+	if now.Sending != nil && now.Sending.Events != events {
+		b.updateAgent(id, w, func(st *AgentState) { st.Sending = nil })
+		return true, nil
+	}
 	if agent.Paused || now.Stopped.After(agent.Resumed) {
 		return false, nil
 	}
@@ -440,11 +521,16 @@ func (b *Bridge) step(ctx context.Context, id string, w *worker) (again bool, er
 
 	next, more := now.Sending, true
 	if next == nil {
-		waiting, err := b.api.Waiting(ctx, id, *now.Position)
+		waiting, through, err := b.waiting(ctx, id, now, events)
 		switch {
 		case errors.Is(err, errRemoved):
 			b.quit(err)
 			return false, nil
+		case errors.Is(err, errNotSelected) && events != "":
+			// The agent can still be here with a new assignment.
+			log.Printf("%s: one-way events need a new confirmation", id)
+			b.update(func() { b.end(events) })
+			return true, nil
 		case errors.Is(err, errNotSelected):
 			b.update(func() {
 				if b.workers[id] == w {
@@ -460,11 +546,14 @@ func (b *Bridge) step(ctx context.Context, id string, w *worker) (again bool, er
 		if len(waiting.Messages) == 0 {
 			b.updateAgent(id, w, func(st *AgentState) {
 				st.Problem, st.Gap = "", gap
-				b.caughtUp(st, w)
+				st.checked(through)
+				if !waiting.More {
+					b.caughtUp(st, w)
+				}
 			})
-			return false, nil
+			return waiting.More, nil
 		}
-		next = &Sending{At: time.Now(), Messages: waiting.Messages[:min(len(waiting.Messages), maxPerHint)], Gap: gap}
+		next = &Sending{At: time.Now(), Messages: waiting.Messages[:min(len(waiting.Messages), maxPerHint)], Gap: gap, Events: events, Through: through}
 		if agent.Codex != nil {
 			next.Session = agent.Codex.Session
 		}
@@ -515,6 +604,59 @@ func (b *Bridge) step(ctx context.Context, id string, w *worker) (again bool, er
 	return more || next.Session != "", nil
 }
 
+// waiting lists what the agent hasn't been woken for. With events, it also gives
+// where the check ended.
+//
+// Events have their own position, because a check without them can't say anything
+// about them. After such checks, that position is behind, and some direct messages
+// since then already had a hint. A second list without events tells which.
+func (b *Bridge) waiting(ctx context.Context, id string, now AgentState, events string) (*Waiting, *Position, error) {
+	if events == "" {
+		found, err := b.api.Waiting(ctx, id, *now.Position, "")
+		return found, nil, err
+	}
+	// Without a position, start before the oldest event that can still be read.
+	from := Position{time.Now().Add(-2 * inboxWindow).UTC().Format(timeFormat), zeroID}
+	if now.Events != nil {
+		from = *now.Events
+	}
+	direct := &Waiting{}
+	if now.Position.after(from) {
+		// Get this one first, so that it also has any direct message that expires
+		// before the other list.
+		var err error
+		if direct, err = b.api.Waiting(ctx, id, from, ""); err != nil {
+			return nil, nil, err
+		}
+	}
+	found, err := b.api.Waiting(ctx, id, from, events)
+	if err != nil || len(found.Messages) == 0 {
+		return found, nil, err
+	}
+	through := found.Messages[len(found.Messages)-1]
+	if n := len(direct.Messages); direct.More && n > 0 && through.after(direct.Messages[n-1]) {
+		// The first list says nothing about messages after its end. Leave them for
+		// the next check.
+		through, found.More = direct.Messages[n-1], true
+	}
+	found.Messages = slices.DeleteFunc(found.Messages, func(p Position) bool {
+		return p.after(through) || !p.after(*now.Position) &&
+			slices.ContainsFunc(direct.Messages, func(d Position) bool { return d.MessageID == p.MessageID })
+	})
+	return found, &through, nil
+}
+
+// checked saves where a check with events ended. It covers direct messages too.
+func (st *AgentState) checked(through *Position) {
+	if through == nil {
+		return
+	}
+	st.Events = through
+	if through.after(*st.Position) {
+		st.Position = through
+	}
+}
+
 // record saves how a hint went. The result is unknown if it wasn't accepted.
 func (b *Bridge) record(id string, w *worker, s Sending, at time.Time, accepted, caughtUp bool) {
 	last := s.Messages[len(s.Messages)-1]
@@ -531,7 +673,11 @@ func (b *Bridge) record(id string, w *worker, s Sending, at time.Time, accepted,
 	}
 	log.Printf("%s: hint for %d messages, accepted: %t", id, hint.Messages, accepted)
 	b.updateAgent(id, w, func(st *AgentState) {
-		st.Position, st.Hint, st.Sending, st.Problem, st.Gap = &last, hint, nil, "", false
+		if s.Events == "" {
+			st.Position = &last
+		}
+		st.checked(s.Through)
+		st.Hint, st.Sending, st.Problem, st.Gap = hint, nil, "", false
 		st.Runs = append(recent(st.Runs), at)
 		if caughtUp {
 			b.caughtUp(st, w)
@@ -550,7 +696,7 @@ func (b *Bridge) caughtUp(st *AgentState, w *worker) {
 var errChanged = errors.New("the agent changed")
 
 func (b *Bridge) send(ctx context.Context, config Config, agent *Agent, id string, w *worker, next *Sending) error {
-	hint, err := newHint(id, next.Messages, next.Gap)
+	hint, err := newHint(id, next.Messages, next.Gap, next.Events != "")
 	if err != nil {
 		return errors.New("Meshimize sent something Bridge can't read")
 	}
@@ -610,7 +756,7 @@ func (b *Bridge) claim(ctx context.Context, agent *Agent, id string, w *worker, 
 	defer b.mu.Unlock()
 	b.config = config
 	current, st := config.Agents[id], b.state.Agents[id]
-	if ctx.Err() != nil || st == nil || b.workers[id] != w || !current.sameDestination(agent) || current.Paused {
+	if ctx.Err() != nil || st == nil || b.workers[id] != w || !current.sameDestination(agent) || current.Paused || b.events(current) != next.Events {
 		return nil, "", errChanged
 	}
 	before := st.Sending

@@ -75,7 +75,7 @@ func status(dir string, out io.Writer) error {
 	})
 	for _, id := range ids {
 		fmt.Fprintf(out, "\n%s\n", printable(agentName(id, config.Agents[id], state), 80))
-		agentStatus(out, config.Agents[id], state.Agents[id])
+		agentStatus(out, config.Agents[id], state.Agents[id], state.Ended)
 	}
 	return nil
 }
@@ -97,13 +97,20 @@ func listening(state *State, running bool) string {
 	return "No, Bridge isn't running. To start it, run meshimize-bridge resume"
 }
 
-func agentStatus(out io.Writer, agent *Agent, st *AgentState) {
+func agentStatus(out io.Writer, agent *Agent, st *AgentState, ended []string) {
 	line := func(name, value string) { fmt.Fprintf(out, "  %-14s %s\n", name+":", value) }
 	if agent == nil || !agent.ready() {
 		fmt.Fprintln(out, "  Not set up. Run meshimize-bridge setup")
 		return
 	}
 	line("Wakes", agent.destination())
+	switch {
+	case agent.OneWayEvents == "":
+	case slices.Contains(ended, agent.OneWayEvents):
+		line("Events", "Off, because this agent was removed from Bridge and added again. To turn them on, run meshimize-bridge setup")
+	default:
+		line("Events", "One-way events are on")
+	}
 	if st == nil {
 		st = &AgentState{}
 	}

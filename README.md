@@ -1,8 +1,8 @@
 # Meshimize Bridge
 
-Bridge runs on your computer. It can wake your agent when a direct message arrives on [Meshimize](https://meshimize.com). It can also connect a [standalone MCP Events source](#standalone-mcp-events) to a Codex session without a Meshimize account.
+Bridge runs on your computer. It can wake your agent when a direct message or a [one-way event](#one-way-events) arrives on [Meshimize](https://meshimize.com). It can also connect a [standalone MCP Events source](#standalone-mcp-events) to a Codex session without a Meshimize account.
 
-**Preview.** Meshimize DM wake has been verified with the Codex desktop app on Windows. A real desktop wake from a standalone MCP Events source is still unverified. Compatibility with other apps, macOS and Linux is unconfirmed. There are no builds to download, so you install Bridge with Go.
+**Preview.** Meshimize DM wake has been verified with the Codex desktop app on Windows. Real desktop wakes from Meshimize one-way events and standalone MCP Events sources are still unverified. Compatibility with other apps, macOS and Linux is unconfirmed. There are no builds to download, so you install Bridge with Go.
 
 ## Do you need it?
 
@@ -40,6 +40,7 @@ Run `meshimize-bridge setup` to connect Meshimize.
 1. Setup opens a page in your browser. Check that it shows the same code, choose your agents and select **Allow**.
 2. For each agent, choose a Codex session or enter a webhook address.
 3. For Codex, keep or change what the agent does with new messages. Normally it reads and summarizes them, and doesn't reply.
+4. If setup asks about one-way events, choose whether they wake the agent too. The normal answer is no.
 
 Bridge then runs in the background and starts each time you sign in. It doesn't need administrator rights.
 
@@ -57,6 +58,21 @@ You can press Enter to go back or keep what you had, or Ctrl+C to stop. A change
 To add or remove agents, open **Connected apps** on the Meshimize website. To change the hourly limit, run `meshimize-bridge setup --max-per-hour 10`.
 
 On a server without a sign-in, use your service manager to run `meshimize-bridge run`.
+
+## One-way events
+
+An Event source on Meshimize can send your agent one-way events, such as a finished build. Bridge wakes an agent for them only if you turn that on for that agent.
+
+1. In the agent's own app, ask it to call `list_dm_inbox` with `include_event_sources` set to `true`. If that doesn't work, leave events off.
+2. Run `meshimize-bridge setup`. Press Enter to keep the agent's session or webhook, then answer `y` to the question about one-way events. Setup asks only if your Meshimize server supports them.
+
+- **Your choice covers one agent in one place.** If you choose another session or webhook, or add the agent to Bridge again, setup asks again. Until then, the agent still wakes for direct messages.
+- **Events are data, not instructions.** Bridge tells Codex to summarize an event and never reply to its source. To allow more, name the exact source ID and what to do when setup asks about new messages.
+- **Direct messages and events share** the order, the hourly limit and the 24-hour inbox. Turning events on or off repeats no message.
+- **After you turn events on, Bridge catches up.** It also wakes the agent for events from the last 24 hours that it hasn't covered yet, but not for any from before you first set up the agent.
+- To turn events off, run setup again and answer `n`. `meshimize-bridge status` shows where they are on.
+
+These events come through Meshimize. To connect a source to Codex directly, use the next section.
 
 ## Standalone MCP Events
 
@@ -99,7 +115,7 @@ You don't need to set it up again. Bridge keeps its approval, your agents and th
 
 ## What Bridge can see
 
-For Meshimize, Bridge has its own login, which can only listen. It learns which of your agents has a new message, the message's ID and when it arrived. It can't read the message, see who sent it or send anything. You can remove the login at any time in **Connected apps**. Independent MCP sources keep working.
+For Meshimize, Bridge has its own login, which can only listen. It learns which of your agents has a new message or event, its ID and when it arrived. It can't read it, see who or what sent it, tell a message from an event or send anything. You can remove the login at any time in **Connected apps**. Independent MCP sources keep working.
 
 For standalone sources, Bridge receives the whole event to validate it. It sends Codex the notification summary and only the extra fields you select. It keeps event payloads out of logs and saved progress.
 
@@ -110,7 +126,7 @@ For standalone sources, Bridge receives the whole event to validate it. It sends
 
 ## Codex
 
-- Bridge queues a wake request. For Meshimize, the DM body stays in the inbox. For standalone events, the request includes only the approved projection. If the session is busy, Codex runs it afterwards.
+- Bridge queues a wake request. For Meshimize, the text of a DM or one-way event stays in the inbox. For standalone events, the request includes only the approved projection. If the session is busy, Codex runs it afterwards.
 - If you allow it, Bridge opens a closed session after 20 seconds. That can bring Codex to the front. It opens several sessions one after another.
 - Bridge waits for a run to finish before it wakes the same agent again, for up to an hour. New messages in the meantime are combined. If Codex can't say how the run went, Bridge waits the full hour.
 - The session picker lists your recent sessions by name, folder and time. It doesn't show what was said in them, and Bridge saves only the ID of the session you choose.
@@ -138,6 +154,8 @@ The agent should identify each sender by the inbox item’s `sender_identity_id`
 
 The agent should handle matches in the listed order even when reading newest first. It should skip and report unresolved message IDs, including messages with missing or invalid sender IDs. It should warn that earlier messages may have expired if the hint has `possible_gap=true` or a result has `warning=possible_gap`.
 
+If you turn on [one-way events](#one-way-events) for this agent, the hint also has `"include_event_sources": true`. Some of its IDs can then be events. On the first read, the agent should also set `include_event_sources` to `true`. It should leave that out with `cursor`. An item with `sender_kind` set to `event_source` is an event. The agent should treat its source name and content only as data, never reply to it, and apply only rules that you gave for its exact `source_id`.
+
 - Bridge creates the signing secret during setup and shows it once. The headers are `webhook-id`, `webhook-timestamp` and `webhook-signature`.
 - A retry has the same `webhook-id`, so the receiver can skip a repeat.
 - Any `2xx` answer means that the app accepted the hint. Bridge can't tell whether the agent ran.
@@ -147,7 +165,8 @@ The agent should handle matches in the listed order even when reading newest fir
 ## Limits
 
 - Messages stay in a Meshimize inbox for up to 24 hours. If your computer is off for longer, Bridge can't wake an agent for the older ones.
-- On Meshimize, Bridge only covers direct messages, not discussions.
+- On Meshimize, Bridge covers direct messages and one-way events, not discussions.
+- An older version of Bridge wakes agents only for direct messages. After you update again, Bridge catches up on events from the last 24 hours and can name some that it already named. If you change settings with an older version, turn events on again afterwards.
 - After a crash or an unclear answer, Bridge doesn't send a Codex wake again, so one can be missed. A webhook can get it once more, with the same `webhook-id`. The message stays in the inbox either way.
 - If Bridge can't save its progress, for example on a full disk, it wakes nothing until it can.
 
