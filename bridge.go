@@ -620,23 +620,28 @@ func (b *Bridge) waiting(ctx context.Context, id string, now AgentState, events 
 	if now.Events != nil {
 		from = *now.Events
 	}
-	var direct []Position
+	direct := &Waiting{}
 	if now.Position.after(from) {
-		// Both lists start at the same place and have the same size, so this one has
-		// every direct message of the other. Get it first, in case one expires.
-		found, err := b.api.Waiting(ctx, id, from, "")
-		if err != nil {
+		// Get this one first, so that it also has any direct message that expires
+		// before the other list.
+		var err error
+		if direct, err = b.api.Waiting(ctx, id, from, ""); err != nil {
 			return nil, nil, err
 		}
-		direct = found.Messages
 	}
 	found, err := b.api.Waiting(ctx, id, from, events)
 	if err != nil || len(found.Messages) == 0 {
 		return found, nil, err
 	}
 	through := found.Messages[len(found.Messages)-1]
+	if n := len(direct.Messages); direct.More && n > 0 && through.after(direct.Messages[n-1]) {
+		// The first list says nothing about messages after its end. Leave them for
+		// the next check.
+		through, found.More = direct.Messages[n-1], true
+	}
 	found.Messages = slices.DeleteFunc(found.Messages, func(p Position) bool {
-		return !p.after(*now.Position) && slices.ContainsFunc(direct, func(d Position) bool { return d.MessageID == p.MessageID })
+		return p.after(through) || !p.after(*now.Position) &&
+			slices.ContainsFunc(direct.Messages, func(d Position) bool { return d.MessageID == p.MessageID })
 	})
 	return found, &through, nil
 }

@@ -6,6 +6,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -357,6 +358,46 @@ func TestCatchesUpOnEventsAcrossPages(t *testing.T) {
 	equal(t, "hints", ids(hints), strings.Join(want, " "))
 	for _, h := range hints {
 		equal(t, "gap", h.PossibleGap, false)
+	}
+}
+
+// Messages can expire between the two lists. The second one then reaches further.
+func TestMessagesThatExpireBetweenChecksRepeatNothing(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		expired int
+	}{{"none", 0}, {"the oldest", 1}, {"the whole first page", 20}, {"all of them", 45}} {
+		t.Run(test.name, func(t *testing.T) {
+			m, codex := withEvents(t), newCodexApp(t, fakeMode{Turns: "auto"})
+			dir := newHome(t, m, map[string]*Agent{agentA: withOneWay(codexAt(sessionA), assignA)})
+			for range 45 {
+				m.dm(agentA)
+			}
+			event := m.oneWay(agentA)
+			covered := m.messages[agentA][44]
+			must(t, writeJSON(statePath(dir), State{Agents: map[string]*AgentState{
+				agentA: {Position: &covered, CaughtUp: time.Now()},
+			}}))
+			var once sync.Once
+			b := startBridge(t, dir, func(b *Bridge) {
+				next := b.api.client.Transport
+				b.api.client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+					res, err := next.RoundTrip(r)
+					if err == nil && strings.HasSuffix(r.URL.Path, "/waiting") && !r.URL.Query().Has("include_event_sources") {
+						once.Do(func() {
+							m.mu.Lock()
+							defer m.mu.Unlock()
+							m.messages[agentA] = m.messages[agentA][test.expired:]
+						})
+					}
+					return res, err
+				})
+			})
+			b.listen()
+			eventually(t, "the event", func() bool { return b.agent(agentA).Position.MessageID == event })
+			b.ran(agentA, runCompleted)
+			equal(t, "hints", ids(codex.hints(sessionA)), event)
+		})
 	}
 }
 
